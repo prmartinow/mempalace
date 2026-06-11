@@ -77,9 +77,9 @@ def _load_hallways() -> list[dict]:
         logger.debug("hallways: load failed, treating as empty", exc_info=True)
         return []
     if isinstance(raw, dict) and "hallways" in raw:
-        return raw.get("hallways") or []
+        raw = raw.get("hallways") or []
     if isinstance(raw, list):
-        return raw
+        return [h for h in raw if isinstance(h, dict)]
     return []
 
 
@@ -257,13 +257,17 @@ def compute_hallways_for_wing(
     for h in existing:
         if h.get("wing") != wing:
             continue
+        entity_a = h.get("entity_a")
+        entity_b = h.get("entity_b")
+        if not isinstance(entity_a, str) or not isinstance(entity_b, str):
+            continue
         # Canonicalize the lookup key by sorting the entity pair — must
         # match the symmetric ID generation in _hallway_id (which also
         # sorts). Without this, a persisted record with reversed entity
         # order would silently miss the lookup and lose its accumulated
         # dynamics on every recompute. Per PR #1578 review
         # (gemini-code-assist, HIGH priority).
-        key = tuple(sorted([h.get("entity_a"), h.get("entity_b")]))
+        key = tuple(sorted([entity_a, entity_b]))
         # Only copy the fields the dynamics layer cares about; everything
         # else is recomputed deterministically from the drawer set.
         existing_dynamics_lookup[key] = {

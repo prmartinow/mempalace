@@ -861,6 +861,47 @@ class TestDiaryIngest:
         assert "content_hash" in entry, "legacy skip path must record the hash"
         assert entry["content_hash"] == hashlib.sha256(text.encode("utf-8")).hexdigest()
 
+    def test_malformed_state_payload_is_treated_as_empty(self, tmp_path):
+        diary_dir = tmp_path / "diaries"
+        diary_dir.mkdir()
+        diary_file = diary_dir / "2026-04-13.md"
+        diary_file.write_text(
+            "# 2026-04-13\n\n## 10:00 — Test\n\nBody content long enough to ingest.\n",
+            encoding="utf-8",
+        )
+        palace_dir = tmp_path / "palace"
+
+        from mempalace.diary_ingest import _state_file_for, ingest_diaries
+
+        state_file = _state_file_for(str(palace_dir), diary_dir.resolve())
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(json.dumps(["not", "a", "state", "dict"]), encoding="utf-8")
+
+        result = ingest_diaries(str(diary_dir), str(palace_dir))
+        assert result["days_updated"] == 1
+
+    def test_malformed_state_entry_is_treated_as_empty(self, tmp_path):
+        diary_dir = tmp_path / "diaries"
+        diary_dir.mkdir()
+        diary_file = diary_dir / "2026-04-13.md"
+        diary_file.write_text(
+            "# 2026-04-13\n\n## 10:00 — Test\n\nBody content long enough to ingest.\n",
+            encoding="utf-8",
+        )
+        palace_dir = tmp_path / "palace"
+
+        from mempalace.diary_ingest import _state_file_for, ingest_diaries
+
+        state_file = _state_file_for(str(palace_dir), diary_dir.resolve())
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(
+            json.dumps({f"diary|{diary_file.name}": "not-a-state-entry"}),
+            encoding="utf-8",
+        )
+
+        result = ingest_diaries(str(diary_dir), str(palace_dir))
+        assert result["days_updated"] == 1
+
     def test_state_file_lives_outside_diary_dir(self, tmp_path):
         # Regression: the original implementation wrote
         # ``.diary_ingest_state.json`` *inside* the user's diary directory,

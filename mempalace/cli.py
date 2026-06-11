@@ -2,10 +2,11 @@
 """
 MemPalace — Give your AI a memory. No API key required.
 
-Three ways to ingest:
+Four ways to ingest:
   Projects:      mempalace mine ~/projects/my_app                  (code, docs, notes)
   Conversations: mempalace mine <convo-dir> --mode convos          (Claude Code, Claude.ai, ChatGPT, Slack exports)
   Documents:     mempalace mine <docs-dir> --mode extract          (PDF, DOCX, PPTX, XLSX, RTF, EPUB — requires mempalace[extract])
+  Codex:         mempalace mine ~/.codex --mode codex              (OpenAI Codex sessions)
 
 Same palace. Same search. Different ingest strategies.
 
@@ -15,6 +16,9 @@ Commands:
     mempalace mine <dir>                  Mine project files (default)
     mempalace mine <dir> --mode convos    Mine conversation exports
     mempalace mine <dir> --mode extract   Mine binary office documents (PDF/DOCX/etc.)
+    mempalace mine ~/.codex --mode codex  Mine OpenAI Codex session history
+    mempalace codex search "query"        Exact Codex session evidence lookup
+    mempalace codex read <session-id>     Read normalized Codex session messages
     mempalace search "query"              Find anything, exact words
     mempalace mcp                         Show MCP setup command
     mempalace wake-up                     Show L0 + L1 wake-up context
@@ -25,6 +29,7 @@ Examples:
     mempalace init ~/projects/my_app
     mempalace mine ~/projects/my_app
     mempalace mine ~/.claude/projects/-Users-you-Projects-my_app --mode convos --wing my_app
+    mempalace mine ~/.codex --mode codex --wing codex
     mempalace search "why did we switch to GraphQL"
     mempalace search "pricing discussion" --wing my_app --room costs
 """
@@ -33,6 +38,8 @@ import os
 import sys
 import shlex
 import argparse
+import json
+import time
 from pathlib import Path
 
 from .config import MempalaceConfig
@@ -505,7 +512,23 @@ def cmd_mine(args):
     from .palace import MineAlreadyRunning, MineValidationError
 
     try:
-        if args.mode == "convos":
+        if args.mode == "codex":
+            from .codex_miner import mine_codex_locked
+
+            mine_codex_locked(
+                codex_home=args.dir,
+                palace_path=palace_path,
+                wing=args.wing,
+                room=args.room,
+                source_name=args.source_name,
+                archived=args.archived,
+                agent=args.agent,
+                limit=args.limit,
+                dry_run=args.dry_run,
+                force=args.force,
+                max_chunks_per_file=getattr(args, "max_chunks_per_file", None),
+            )
+        elif args.mode == "convos":
             from .convo_miner import mine_convos
 
             mine_convos(
@@ -707,6 +730,293 @@ def cmd_search(args):
         )
     except SearchError:
         sys.exit(1)
+
+
+def cmd_codex(args):
+    from .codex_search import (
+        CodexFilters,
+        CodexSearchError,
+        human_read,
+        human_search,
+        human_sessions,
+        human_status,
+        list_sessions,
+        palace_path_from_args,
+        read_session,
+        search_sessions,
+        status,
+    )
+
+    palace_path = palace_path_from_args(args)
+    try:
+        if args.codex_command == "search":
+            filters = CodexFilters(
+                wing=args.wing,
+                room=args.room,
+                source=args.source,
+                project=args.project,
+                since=args.since,
+                until=args.until,
+                role=args.role,
+                archived=args.archived,
+                limit=args.limit,
+                offset=args.offset,
+            )
+            result = search_sessions(args.query, palace_path, filters)
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) if args.json else human_search(result))
+        elif args.codex_command == "list":
+            filters = CodexFilters(
+                wing=args.wing,
+                room=args.room,
+                source=args.source,
+                project=args.project,
+                since=args.since,
+                until=args.until,
+                archived=args.archived,
+                limit=args.limit,
+                offset=args.offset,
+            )
+            result = list_sessions(palace_path, filters)
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) if args.json else human_sessions(result["sessions"]))
+        elif args.codex_command == "read":
+            result = read_session(
+                palace_path,
+                args.target,
+                source=args.source,
+                wing=args.wing,
+                room=args.room,
+                limit_messages=args.limit_messages,
+                raw=args.raw,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) if args.json else human_read(result))
+        elif args.codex_command == "status":
+            filters = CodexFilters(
+                wing=args.wing,
+                room=args.room,
+                source=args.source,
+                archived=args.archived,
+                limit=0,
+            )
+            result = status(palace_path, filters)
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) if args.json else human_status(result))
+    except CodexSearchError as exc:
+        print(f"mempalace codex: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+
+def _coerce_chroma_metadata_value(value):
+    """Return a Chroma-compatible scalar metadata value, or None to omit."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        return value
+    text = str(value)
+    return text if text else None
+
+
+def _bulk_add_record_to_payload(record: dict, default_wing: str = None, default_room: str = None):
+    """Normalize one JSONL bulk-add record into (id, document, metadata)."""
+    import hashlib
+    from datetime import datetime
+
+    from .config import sanitize_content, sanitize_name, strip_lone_surrogates
+
+    wing = sanitize_name(record.get("wing") or default_wing, "wing")
+    room = sanitize_name(record.get("room") or default_room, "room")
+    content = sanitize_content(str(record.get("content") or ""))
+    source_file = strip_lone_surrogates(str(record.get("source_file") or ""))
+    added_by = strip_lone_surrogates(str(record.get("added_by") or "mempalace-cli"))
+
+    raw_id = record.get("id")
+    if raw_id:
+        drawer_id = strip_lone_surrogates(str(raw_id))
+        if not drawer_id or "\x00" in drawer_id:
+            raise ValueError("id must be a non-empty string without null bytes")
+    else:
+        stable = "\0".join([wing, room, source_file, content])
+        drawer_id = f"drawer_{wing}_{room}_{hashlib.sha256(stable.encode()).hexdigest()[:24]}"
+
+    metadata = {
+        "wing": wing,
+        "room": room,
+        "source_file": source_file,
+        "added_by": added_by,
+        "filed_at": datetime.now().isoformat(),
+    }
+    raw_metadata = record.get("metadata")
+    if isinstance(raw_metadata, dict):
+        for key, value in raw_metadata.items():
+            if not isinstance(key, str) or not key:
+                continue
+            coerced = _coerce_chroma_metadata_value(value)
+            if coerced is not None:
+                metadata[key] = coerced
+    metadata["wing"] = wing
+    metadata["room"] = room
+    metadata["source_file"] = source_file
+    metadata["added_by"] = added_by
+    return drawer_id, content, metadata
+
+
+def cmd_bulk_add_jsonl(args):
+    """Upsert JSONL drawer records through the MemPalace runtime."""
+    import json
+
+    from .palace import get_collection
+
+    palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
+    input_path = getattr(args, "input", "-")
+    batch_size = max(int(getattr(args, "batch_size", 100) or 100), 1)
+    dry_run = bool(getattr(args, "dry_run", False))
+    progress = bool(getattr(args, "progress", False))
+    started_at = time.monotonic()
+
+    if input_path == "-":
+        handle = sys.stdin
+        close_handle = False
+    else:
+        handle = open(os.path.expanduser(input_path), "r", encoding="utf-8")
+        close_handle = True
+
+    records_seen = 0
+    records_valid = 0
+    records_upserted = 0
+    records_added = 0
+    records_already_present = 0
+    records_skipped_unchanged = 0
+    failed: list[dict] = []
+    ids: list[str] = []
+    docs: list[str] = []
+    metas: list[dict] = []
+    collection = None
+    batches_flushed = 0
+
+    def emit_progress(status: str, batch_len: int = 0, batch_number: int | None = None) -> None:
+        if not progress:
+            return
+        elapsed = time.monotonic() - started_at
+        batch_display = batch_number if batch_number is not None else batches_flushed + 1
+        print(
+            "mempalace bulk-add-jsonl: "
+            f"{status} batch={batch_display} batch_size={batch_len} "
+            f"seen={records_seen} valid={records_valid} upserted={records_upserted} "
+            f"added={records_added} already_present={records_already_present} "
+            f"skipped_unchanged={records_skipped_unchanged} failed={len(failed)} elapsed={elapsed:.1f}s",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def same_record_hash(existing_meta: dict | None, incoming_meta: dict) -> bool:
+        if not isinstance(existing_meta, dict):
+            return False
+        for key in ("sync_hash", "input_hash", "content_hash"):
+            incoming = incoming_meta.get(key)
+            if incoming and existing_meta.get(key) == incoming:
+                return True
+        return False
+
+    def flush_batch() -> None:
+        nonlocal records_upserted, records_added, records_already_present, records_skipped_unchanged
+        nonlocal ids, docs, metas, collection, batches_flushed
+        if not ids:
+            return
+        batch_len = len(ids)
+        batch_number = batches_flushed + 1
+        emit_progress("flushing", batch_len, batch_number)
+        if not dry_run:
+            collection = collection or get_collection(palace_path, create=True)
+            include = ["metadatas"] if getattr(args, "skip_unchanged", False) else []
+            existing_result = collection.get(ids=ids, include=include)
+            existing_ids_list = existing_result.get("ids") or []
+            existing_ids = set(existing_ids_list)
+            existing_metas = existing_result.get("metadatas") or []
+            meta_by_id = {
+                drawer_id: existing_metas[index] if index < len(existing_metas) else None
+                for index, drawer_id in enumerate(existing_ids_list)
+            }
+            upsert_ids: list[str] = []
+            upsert_docs: list[str] = []
+            upsert_metas: list[dict] = []
+            for drawer_id, doc, meta in zip(ids, docs, metas):
+                if (
+                    getattr(args, "skip_unchanged", False)
+                    and drawer_id in existing_ids
+                    and same_record_hash(meta_by_id.get(drawer_id), meta)
+                ):
+                    records_skipped_unchanged += 1
+                    continue
+                upsert_ids.append(drawer_id)
+                upsert_docs.append(doc)
+                upsert_metas.append(meta)
+            records_already_present += len(existing_ids)
+            records_added += len([drawer_id for drawer_id in upsert_ids if drawer_id not in existing_ids])
+            if upsert_ids:
+                collection.upsert(ids=upsert_ids, documents=upsert_docs, metadatas=upsert_metas)
+            records_upserted += len(upsert_ids)
+        else:
+            records_upserted += batch_len
+        batches_flushed += 1
+        emit_progress("flushed", batch_len, batch_number)
+        ids, docs, metas = [], [], []
+
+    try:
+        for line_number, line in enumerate(handle, 1):
+            line = line.strip()
+            if not line:
+                continue
+            records_seen += 1
+            try:
+                record = json.loads(line)
+                if not isinstance(record, dict):
+                    raise ValueError("record must be a JSON object")
+                drawer_id, document, metadata = _bulk_add_record_to_payload(
+                    record,
+                    default_wing=getattr(args, "wing", None),
+                    default_room=getattr(args, "room", None),
+                )
+            except Exception as exc:
+                failed.append({"line": line_number, "error": str(exc)})
+                continue
+            records_valid += 1
+            ids.append(drawer_id)
+            docs.append(document)
+            metas.append(metadata)
+            if len(ids) >= batch_size:
+                flush_batch()
+        flush_batch()
+    finally:
+        if close_handle:
+            handle.close()
+
+    result = {
+        "palace_path": palace_path,
+        "dry_run": dry_run,
+        "records_seen": records_seen,
+        "records_valid": records_valid,
+        "records_failed": len(failed),
+        "records_upserted": records_upserted,
+        "records_added": records_added,
+        "records_already_present": records_already_present,
+        "records_skipped_unchanged": records_skipped_unchanged,
+        "batches_flushed": batches_flushed,
+        "failures": failed[:20],
+    }
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        mode = "would upsert" if dry_run else "upserted"
+        print(
+            f"MemPalace bulk-add-jsonl {mode} {records_upserted} drawer(s) "
+            f"from {records_seen} record(s); {len(failed)} failed."
+        )
+        for failure in failed[:5]:
+            print(f"  line {failure['line']}: {failure['error']}", file=sys.stderr)
+    if failed:
+        sys.exit(2)
 
 
 def cmd_wakeup(args):
@@ -1207,6 +1517,20 @@ def main():
 
     sub = parser.add_subparsers(dest="command")
 
+    def add_codex_filters(p, *, include_role=True, default_limit=10):
+        p.add_argument("--wing", default="codex", help="Limit to one MemPalace wing")
+        p.add_argument("--room", default="session-history", help="Limit to one MemPalace room")
+        p.add_argument("--source", default=None, help="Codex source label, e.g. local")
+        p.add_argument("--project", default=None, help="Substring filter against cwd/project path")
+        p.add_argument("--since", default=None, help="Lower date bound, usually YYYY-MM-DD")
+        p.add_argument("--until", default=None, help="Upper date bound, usually YYYY-MM-DD")
+        if include_role:
+            p.add_argument("--role", choices=["user", "assistant", "all"], default="all")
+        p.add_argument("--archived", choices=["any", "exclude", "only"], default="exclude")
+        p.add_argument("--limit", type=int, default=default_limit)
+        p.add_argument("--offset", type=int, default=0)
+        p.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
     # init
     p_init = sub.add_parser("init", help="Detect rooms from your folder structure")
     p_init.add_argument("dir", help="Project directory to set up")
@@ -1294,15 +1618,31 @@ def main():
     p_mine.add_argument("dir", help="Directory to mine")
     p_mine.add_argument(
         "--mode",
-        choices=["projects", "convos", "extract"],
+        choices=["projects", "convos", "extract", "codex"],
         default="projects",
         help=(
             "Ingest mode: 'projects' for code/docs (default), 'convos' for chat "
             "exports, 'extract' for office documents (PDF/DOCX/RTF/etc., requires "
-            "mempalace[extract])"
+            "mempalace[extract]), 'codex' for OpenAI Codex session history"
         ),
     )
     p_mine.add_argument("--wing", default=None, help="Wing name (default: directory name)")
+    p_mine.add_argument(
+        "--room",
+        default="session-history",
+        help="Room name for --mode codex (default: session-history)",
+    )
+    p_mine.add_argument(
+        "--source-name",
+        default="local",
+        help="Source label for --mode codex stable drawer IDs (default: local)",
+    )
+    p_mine.add_argument(
+        "--archived",
+        choices=["any", "exclude", "only"],
+        default="any",
+        help="Which Codex sessions to mine in --mode codex",
+    )
     p_mine.add_argument(
         "--no-gitignore",
         action="store_true",
@@ -1333,6 +1673,11 @@ def main():
     )
     p_mine.add_argument(
         "--dry-run", action="store_true", help="Show what would be filed without filing"
+    )
+    p_mine.add_argument(
+        "--force",
+        action="store_true",
+        help="For --mode codex, reprocess files even when source mtimes are unchanged",
     )
     p_mine.add_argument(
         "--extract",
@@ -1398,12 +1743,57 @@ def main():
         help="Actually delete drawers (overrides --dry-run; requires --wing or a project root)",
     )
 
+    # codex
+    p_codex = sub.add_parser("codex", help="Search, list, and read mined Codex sessions")
+    codex_sub = p_codex.add_subparsers(dest="codex_command")
+
+    p_codex_search = codex_sub.add_parser("search", help="Exact keyword search over mined Codex sessions")
+    p_codex_search.add_argument("query")
+    add_codex_filters(p_codex_search)
+
+    p_codex_list = codex_sub.add_parser("list", help="List recent mined Codex sessions")
+    add_codex_filters(p_codex_list, include_role=False, default_limit=20)
+
+    p_codex_read = codex_sub.add_parser("read", help="Read normalized Codex session messages")
+    p_codex_read.add_argument("target", help="Session id or Codex JSONL file path")
+    p_codex_read.add_argument("--wing", default="codex")
+    p_codex_read.add_argument("--room", default="session-history")
+    p_codex_read.add_argument("--source", default=None)
+    p_codex_read.add_argument("--limit-messages", type=int, default=40)
+    p_codex_read.add_argument("--raw", action="store_true")
+    p_codex_read.add_argument("--json", action="store_true")
+
+    p_codex_status = codex_sub.add_parser("status", help="Report mined Codex session coverage")
+    p_codex_status.add_argument("--wing", default="codex")
+    p_codex_status.add_argument("--room", default="session-history")
+    p_codex_status.add_argument("--source", default=None)
+    p_codex_status.add_argument("--archived", choices=["any", "exclude", "only"], default="any")
+    p_codex_status.add_argument("--json", action="store_true")
+
     # search
     p_search = sub.add_parser("search", help="Find anything, exact words")
     p_search.add_argument("query", help="What to search for")
     p_search.add_argument("--wing", default=None, help="Limit to one project")
     p_search.add_argument("--room", default=None, help="Limit to one room")
     p_search.add_argument("--results", type=int, default=5, help="Number of results")
+
+    # bulk-add-jsonl
+    p_bulk_add = sub.add_parser(
+        "bulk-add-jsonl",
+        help="Upsert drawer records from JSONL through the MemPalace runtime",
+    )
+    p_bulk_add.add_argument("input", nargs="?", default="-", help="JSONL file path, or '-' for stdin")
+    p_bulk_add.add_argument("--wing", default=None, help="Default wing for records missing wing")
+    p_bulk_add.add_argument("--room", default=None, help="Default room for records missing room")
+    p_bulk_add.add_argument("--batch-size", type=int, default=100)
+    p_bulk_add.add_argument("--progress", action="store_true", help="Write batch progress to stderr")
+    p_bulk_add.add_argument(
+        "--skip-unchanged",
+        action="store_true",
+        help="Skip existing IDs when metadata sync_hash/input_hash/content_hash already matches",
+    )
+    p_bulk_add.add_argument("--dry-run", action="store_true")
+    p_bulk_add.add_argument("--json", action="store_true")
 
     # compress
     p_compress = sub.add_parser(
@@ -1470,7 +1860,7 @@ def main():
         help="Output skill instructions to stdout",
     )
     instructions_sub = p_instructions.add_subparsers(dest="instructions_name")
-    for instr_name in ["init", "search", "mine", "help", "status"]:
+    for instr_name in ["init", "search", "mine", "help", "status", "codex-search"]:
         instructions_sub.add_parser(instr_name, help=f"Output {instr_name} instructions")
 
     # repair
@@ -1600,11 +1990,19 @@ def main():
         cmd_instructions(args)
         return
 
+    if args.command == "codex":
+        if not getattr(args, "codex_command", None):
+            p_codex.print_help()
+            return
+        cmd_codex(args)
+        return
+
     dispatch = {
         "init": cmd_init,
         "mine": cmd_mine,
         "split": cmd_split,
         "search": cmd_search,
+        "bulk-add-jsonl": cmd_bulk_add_jsonl,
         "sweep": cmd_sweep,
         "sync": cmd_sync,
         "mcp": cmd_mcp,

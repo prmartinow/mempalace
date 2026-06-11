@@ -196,6 +196,8 @@ def split_file(filepath, output_dir, dry_run=False):
     boundaries.append(len(lines))
 
     out_dir = Path(output_dir) if output_dir else path.parent
+    if not dry_run:
+        out_dir.mkdir(parents=True, exist_ok=True)
     written = []
 
     for i, (start, end) in enumerate(zip(boundaries, boundaries[1:])):

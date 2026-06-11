@@ -320,6 +320,17 @@ def test_capacity_status_still_flags_real_corruption_under_large_sync(tmp_path):
     assert info["divergence"] == 183_616
 
 
+def test_capacity_status_respects_explicit_small_sync_threshold(tmp_path):
+    seg = "seg-small-sync"
+    _seed_chroma_db(str(tmp_path), sqlite_count=326, segment_id=seg, sync_threshold=2)
+    _write_pickle(str(tmp_path), seg, hnsw_count=2)
+    info = hnsw_capacity_status(str(tmp_path), COLLECTION)
+
+    assert info["diverged"] is True
+    assert info["status"] == "diverged"
+    assert info["divergence"] == 324
+
+
 def test_capacity_status_default_threshold_when_no_sync_metadata(tmp_path):
     """Older palaces without ``hnsw:sync_threshold`` fall back to 2000 floor.
 
@@ -350,6 +361,18 @@ def test_unflushed_path_also_uses_dynamic_floor(tmp_path):
     info = hnsw_capacity_status(str(tmp_path), COLLECTION)
     assert info["hnsw_count"] is None
     assert info["diverged"] is False, info["message"]
+
+
+def test_capacity_status_flags_unflushed_metadata_past_explicit_sync_window(tmp_path):
+    seg = "seg-closets-noflush"
+    _seed_chroma_db(str(tmp_path), sqlite_count=326, segment_id=seg, sync_threshold=2)
+    info = hnsw_capacity_status(str(tmp_path), COLLECTION)
+
+    assert info["hnsw_count"] is None
+    assert info["diverged"] is True
+    assert info["status"] == "diverged"
+    assert info["divergence"] == 326
+    assert "metadata has not been flushed" in info["message"]
 
 
 # ── BM25-only sqlite fallback ─────────────────────────────────────────

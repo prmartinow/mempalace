@@ -130,7 +130,7 @@ def build_graph(col=None, config=None):
             # 2026-04-25 by palace-daemon's verify-routes.sh smoke test
             # against the canonical 151K palace. Closes the same gap as
             # upstream #999 / fork PR #1094 in a different read path.
-            if meta is None:
+            if not isinstance(meta, dict):
                 continue
             room = meta.get("room", "")
             wing = meta.get("wing", "")

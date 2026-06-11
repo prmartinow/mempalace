@@ -68,7 +68,7 @@ from chromadb.errors import NotFoundError as _ChromaNotFoundError  # noqa: E402
 from .backends.chroma import (  # noqa: E402
     ChromaBackend,
     ChromaCollection,
-    _HNSW_BLOAT_GUARD,
+    _hnsw_metadata_for_collection,
     _pin_hnsw_threads,
     hnsw_capacity_status,
 )
@@ -541,11 +541,7 @@ def _get_collection(create=False):
                 except _ChromaNotFoundError:
                     raw = client.create_collection(
                         _config.collection_name,
-                        metadata={
-                            "hnsw:space": "cosine",
-                            "hnsw:num_threads": 1,
-                            **_HNSW_BLOAT_GUARD,
-                        },
+                        metadata=_hnsw_metadata_for_collection(_config.collection_name, "cosine"),
                         **ef_kwargs,
                     )
                 _pin_hnsw_threads(raw)
@@ -663,13 +659,14 @@ def _sanitize_optional_name(value: str = None, field_name: str = "name") -> str:
 
 
 def _tool_status_via_sqlite() -> dict:
-    """Pure-sqlite status reader for the #1222 fallback path.
+    """Pure-sqlite status reader for palace overview.
 
-    When the HNSW capacity probe detects divergence, opening the chromadb
-    persistent client can segfault. This reader pulls the same wing/room
-    breakdown directly from ``embedding_metadata`` so the operator still
-    gets a working status response — and crucially the
-    ``vector_disabled`` flag — without us touching the vector segment.
+    ``mempalace_status`` is called on wake-up, so it must be cheap and
+    robust. Reading counts directly from ``chroma.sqlite3`` avoids loading
+    ChromaDB's embedding function, HNSW segment, or the full metadata set
+    into Python just to build the wing/room breakdown. When the HNSW
+    capacity probe detects divergence, this same path keeps status
+    reachable and reports the ``vector_disabled`` flag.
     """
     import sqlite3 as _sqlite3
 
@@ -716,15 +713,23 @@ def _tool_status_via_sqlite() -> dict:
     except _sqlite3.Error:
         logger.exception("tool_status sqlite fallback read failed")
 
+    missing_wings = total - sum(wings.values())
+    if missing_wings > 0:
+        wings["unknown"] = missing_wings
+    missing_rooms = total - sum(rooms.values())
+    if missing_rooms > 0:
+        rooms["unknown"] = missing_rooms
+
     result = {
         "total_drawers": total,
         "wings": wings,
         "rooms": rooms,
         "protocol": PALACE_PROTOCOL,
         "aaak_dialect": AAAK_SPEC,
-        "vector_disabled": True,
-        "vector_disabled_reason": _vector_disabled_reason,
     }
+    if _vector_disabled:
+        result["vector_disabled"] = True
+        result["vector_disabled_reason"] = _vector_disabled_reason
     if _vector_capacity_status:
         result["hnsw_capacity"] = {
             "sqlite_count": _vector_capacity_status.get("sqlite_count"),
@@ -735,45 +740,14 @@ def _tool_status_via_sqlite() -> dict:
 
 
 def tool_status():
-    # Run the safe sqlite/pickle probe before we touch chromadb. In the
-    # #1222 failure mode, opening the persistent client to call .count()
-    # can segfault — short-circuit to a pure-sqlite path when divergence
-    # is detected so status stays reachable.
+    # Run the safe sqlite/pickle probe and answer from sqlite only. Status is
+    # a wake-up/health tool; opening ChromaDB here can load the embedder and
+    # HNSW segment, making a simple overview slow or fragile.
     db_exists = os.path.isfile(os.path.join(_config.palace_path, "chroma.sqlite3"))
     _refresh_vector_disabled_flag()
-
-    if _vector_disabled:
-        return _tool_status_via_sqlite()
-
-    # Use create=True only when a palace DB already exists on disk -- this
-    # bootstraps the ChromaDB collection on a valid-but-empty palace without
-    # accidentally creating a palace in a non-existent directory (#830).
-    col = _get_collection(create=db_exists)
-    if not col:
+    if not db_exists:
         return _no_palace()
-    count = col.count()
-    wings = {}
-    rooms = {}
-    result = {
-        "total_drawers": count,
-        "wings": wings,
-        "rooms": rooms,
-        "protocol": PALACE_PROTOCOL,
-        "aaak_dialect": AAAK_SPEC,
-    }
-    try:
-        all_meta = _get_cached_metadata(col)
-        for m in all_meta:
-            m = m or {}
-            w = m.get("wing", "unknown")
-            r = m.get("room", "unknown")
-            wings[w] = wings.get(w, 0) + 1
-            rooms[r] = rooms.get(r, 0) + 1
-    except Exception as e:
-        logger.exception("tool_status metadata fetch failed")
-        result["error"] = str(e)
-        result["partial"] = True
-    return result
+    return _tool_status_via_sqlite()
 
 
 # ── AAAK Dialect Spec ─────────────────────────────────────────────────────────

@@ -18,6 +18,20 @@ can discover the taxonomy first if needed.
 
 ## 3. Use MCP Tools (Preferred)
 
+For mined OpenAI Codex session history, use the Codex-specific CLI when the
+user needs exact evidence, session inventory, or readback:
+
+    mempalace codex search "query" --json
+    mempalace codex list --json --limit 20
+    mempalace codex read <session-id> --json --limit-messages 40
+
+For cross-session history questions, run the full playbook:
+
+    mempalace instructions codex-search
+
+Use the general MCP/vector search path below for semantic memory recall across
+all palace content.
+
 If MCP tools are available, use them in this priority order:
 
 - mempalace_search(query, wing, room) -- Primary search tool. Pass the semantic

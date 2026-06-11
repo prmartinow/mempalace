@@ -662,8 +662,10 @@ def _apply_corpus_origin(detected: dict, corpus_origin: dict | None) -> dict:
         return detected
 
     origin_result = corpus_origin.get("result") or {}
+    if not isinstance(origin_result, dict):
+        return detected
     raw_personas = origin_result.get("agent_persona_names") or []
-    persona_lower = {n.lower() for n in raw_personas if isinstance(n, str)}
+    persona_lower = {n.lower() for n in _coerce_string_list(raw_personas)}
     if not persona_lower:
         return detected
 
@@ -672,13 +674,15 @@ def _apply_corpus_origin(detected: dict, corpus_origin: dict | None) -> dict:
     new_uncertain: list = []
 
     for entity in detected.get("people", []):
-        if entity["name"].lower() in persona_lower:
+        name = entity.get("name")
+        if isinstance(name, str) and name.lower() in persona_lower:
             agent_personas.append(_tag_as_persona(entity))
         else:
             new_people.append(entity)
 
     for entity in detected.get("uncertain", []):
-        if entity["name"].lower() in persona_lower:
+        name = entity.get("name")
+        if isinstance(name, str) and name.lower() in persona_lower:
             agent_personas.append(_tag_as_persona(entity))
         else:
             new_uncertain.append(entity)
@@ -696,9 +700,17 @@ def _apply_corpus_origin(detected: dict, corpus_origin: dict | None) -> dict:
     }
 
 
+def _coerce_string_list(value) -> list[str]:
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    if isinstance(value, list):
+        return [item.strip() for item in value if isinstance(item, str) and item.strip()]
+    return []
+
+
 def _tag_as_persona(entity: dict) -> dict:
     """Return a new entity dict tagged as agent_persona with provenance signal."""
-    existing_signals = entity.get("signals", [])
+    existing_signals = _coerce_string_list(entity.get("signals"))
     return {
         **entity,
         "type": "agent_persona",

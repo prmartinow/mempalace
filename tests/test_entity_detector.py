@@ -9,6 +9,7 @@ from unittest.mock import patch
 from mempalace.entity_detector import (
     PROSE_EXTENSIONS,
     STOPWORDS,
+    _apply_corpus_origin,
     _print_entity_list,
     classify_entity,
     confirm_entities,
@@ -543,6 +544,48 @@ def test_stopwords_contains_common_words():
 def test_prose_extensions():
     assert ".txt" in PROSE_EXTENSIONS
     assert ".md" in PROSE_EXTENSIONS
+
+
+# ── _apply_corpus_origin ────────────────────────────────────────────────
+
+
+def test_apply_corpus_origin_ignores_malformed_result():
+    detected = {
+        "people": [{"name": "Claude", "type": "person", "confidence": 0.5, "signals": []}],
+        "projects": [],
+        "topics": [],
+        "uncertain": [],
+    }
+    result = _apply_corpus_origin(detected, {"result": "not-a-dict"})
+    assert result == detected
+
+
+def test_apply_corpus_origin_treats_single_persona_string_as_one_name():
+    detected = {
+        "people": [{"name": "Claude", "type": "person", "confidence": 0.5, "signals": []}],
+        "projects": [],
+        "topics": [],
+        "uncertain": [],
+    }
+    result = _apply_corpus_origin(
+        detected, {"result": {"likely_ai_dialogue": True, "agent_persona_names": "Claude"}}
+    )
+    assert result["agent_personas"][0]["name"] == "Claude"
+
+
+def test_apply_corpus_origin_handles_malformed_existing_signals():
+    detected = {
+        "people": [{"name": "Claude", "type": "person", "confidence": 0.5, "signals": None}],
+        "projects": [],
+        "topics": [],
+        "uncertain": [],
+    }
+    result = _apply_corpus_origin(
+        detected, {"result": {"likely_ai_dialogue": True, "agent_persona_names": ["Claude"]}}
+    )
+    assert result["agent_personas"][0]["signals"] == [
+        "matched corpus_origin agent_persona_names"
+    ]
 
 
 # ── _print_entity_list ─────────────────────────────────────────────────

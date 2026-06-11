@@ -326,7 +326,11 @@ def test_stop_hook_saves_silently_at_interval(tmp_path):
         [{"message": {"role": "user", "content": f"msg {i}"}} for i in range(SAVE_INTERVAL)],
     )
     save_result = {"count": 15, "themes": ["hooks", "notifications"]}
-    with patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result) as mock_save:
+    with (
+        patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result) as mock_save,
+        patch("mempalace.hooks_cli._ingest_transcript"),
+        patch("mempalace.hooks_cli._maybe_auto_ingest"),
+    ):
         result = _capture_hook_output(
             hook_stop,
             {"session_id": "test", "stop_hook_active": False, "transcript_path": str(transcript)},
@@ -339,6 +343,26 @@ def test_stop_hook_saves_silently_at_interval(tmp_path):
     mock_save.assert_called_once_with(str(transcript), "test", wing="wing_sessions", toast=False)
 
 
+def test_stop_hook_ignores_malformed_saved_themes(tmp_path):
+    transcript = tmp_path / "t.jsonl"
+    _write_transcript(
+        transcript,
+        [{"message": {"role": "user", "content": f"msg {i}"}} for i in range(SAVE_INTERVAL)],
+    )
+    save_result = {"count": 15, "themes": ["hooks", 123, None, "  "]}
+    with (
+        patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result),
+        patch("mempalace.hooks_cli._ingest_transcript"),
+        patch("mempalace.hooks_cli._maybe_auto_ingest"),
+    ):
+        result = _capture_hook_output(
+            hook_stop,
+            {"session_id": "test", "stop_hook_active": False, "transcript_path": str(transcript)},
+            state_dir=tmp_path,
+        )
+    assert result["systemMessage"] == "\u2726 15 memories woven into the palace \u2014 hooks"
+
+
 def test_stop_hook_derives_wing_from_transcript_path(tmp_path):
     """When transcript path looks like a Claude Code path, wing is derived from it."""
     project_dir = tmp_path / ".claude" / "projects" / "-home-jp-Projects-myproject"
@@ -349,7 +373,11 @@ def test_stop_hook_derives_wing_from_transcript_path(tmp_path):
         [{"message": {"role": "user", "content": f"msg {i}"}} for i in range(SAVE_INTERVAL)],
     )
     save_result = {"count": 15, "themes": []}
-    with patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result) as mock_save:
+    with (
+        patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result) as mock_save,
+        patch("mempalace.hooks_cli._ingest_transcript"),
+        patch("mempalace.hooks_cli._maybe_auto_ingest"),
+    ):
         _capture_hook_output(
             hook_stop,
             {"session_id": "test", "stop_hook_active": False, "transcript_path": str(transcript)},
@@ -372,7 +400,11 @@ def test_stop_hook_tracks_save_point(tmp_path):
 
     # First call saves silently with systemMessage notification
     save_result = {"count": 15, "themes": ["hooks"]}
-    with patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result):
+    with (
+        patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result),
+        patch("mempalace.hooks_cli._ingest_transcript"),
+        patch("mempalace.hooks_cli._maybe_auto_ingest"),
+    ):
         result = _capture_hook_output(hook_stop, data, state_dir=tmp_path)
     assert "systemMessage" in result
 
@@ -1326,7 +1358,11 @@ def test_stop_hook_oserror_on_last_save_read(tmp_path):
     # Write invalid content to last save file
     (tmp_path / "test_last_save").write_text("not_a_number")
     save_result = {"count": 15, "themes": ["testing"]}
-    with patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result):
+    with (
+        patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result),
+        patch("mempalace.hooks_cli._ingest_transcript"),
+        patch("mempalace.hooks_cli._maybe_auto_ingest"),
+    ):
         result = _capture_hook_output(
             hook_stop,
             {"session_id": "test", "stop_hook_active": False, "transcript_path": str(transcript)},
@@ -1349,7 +1385,11 @@ def test_stop_hook_oserror_on_write(tmp_path):
 
     save_result = {"count": 15, "themes": []}
     with patch("mempalace.hooks_cli.STATE_DIR", tmp_path):
-        with patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result):
+        with (
+            patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result),
+            patch("mempalace.hooks_cli._ingest_transcript"),
+            patch("mempalace.hooks_cli._maybe_auto_ingest"),
+        ):
             with patch.object(Path, "write_text", bad_write_text):
                 result = _capture_hook_output(
                     hook_stop,
@@ -1518,7 +1558,11 @@ def test_stop_hook_enabled_by_default(tmp_path):
         mock_cfg_cls.return_value.hooks_auto_save = True
         mock_cfg_cls.return_value.hook_silent_save = True
         mock_cfg_cls.return_value.hook_desktop_toast = False
-        with patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result):
+        with (
+            patch("mempalace.hooks_cli._save_diary_direct", return_value=save_result),
+            patch("mempalace.hooks_cli._ingest_transcript"),
+            patch("mempalace.hooks_cli._maybe_auto_ingest"),
+        ):
             result = _capture_hook_output(
                 hook_stop,
                 {
@@ -1649,9 +1693,13 @@ def test_stop_hook_rejects_injected_stop_hook_active(tmp_path):
         transcript,
         [{"message": {"role": "user", "content": f"msg {i}"}} for i in range(SAVE_INTERVAL)],
     )
-    with patch(
-        "mempalace.hooks_cli._save_diary_direct", return_value={"count": 1, "themes": []}
-    ) as mock_save:
+    with (
+        patch(
+            "mempalace.hooks_cli._save_diary_direct", return_value={"count": 1, "themes": []}
+        ) as mock_save,
+        patch("mempalace.hooks_cli._ingest_transcript"),
+        patch("mempalace.hooks_cli._maybe_auto_ingest"),
+    ):
         _capture_hook_output(
             hook_stop,
             {

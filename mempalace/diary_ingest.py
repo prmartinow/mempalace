@@ -53,6 +53,16 @@ def _state_file_for(palace_path: str, diary_dir: Path) -> Path:
     return state_root / f"diary_ingest_{key}.json"
 
 
+def _load_state(state_file: Path, force: bool) -> dict:
+    if force or not state_file.exists():
+        return {}
+    try:
+        state = json.loads(state_file.read_text())
+    except Exception:
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
 def _split_entries(text):
     """Split diary text into (header, body) pairs per ## entry."""
     parts = DIARY_ENTRY_RE.split(text)
@@ -123,13 +133,7 @@ def ingest_diaries(
         return {"days_updated": 0, "closets_created": 0}
 
     state_file = _state_file_for(str(palace_path), diary_dir)
-    if force or not state_file.exists():
-        state: dict = {}
-    else:
-        try:
-            state = json.loads(state_file.read_text())
-        except Exception:
-            state = {}
+    state = _load_state(state_file, force)
 
     drawers_col = get_collection(palace_path)
     closets_col = get_closets_collection(palace_path)
@@ -152,6 +156,8 @@ def ingest_diaries(
         # on same-length edits (e.g. "teh" → "the"), silently dropping real edits.
         state_key = f"{wing}|{diary_path.name}"
         prev_entry = state.get(state_key, {})
+        if not isinstance(prev_entry, dict):
+            prev_entry = {}
         prev_hash = prev_entry.get("content_hash")
         prev_size = prev_entry.get("size", 0)
         curr_size = len(text)
@@ -179,7 +185,7 @@ def ingest_diaries(
         # not interleave the upsert + closet-rebuild.
         with mine_lock(source_file):
             entries = _split_entries(text)
-            prev_entry_count = state.get(state_key, {}).get("entry_count", 0)
+            prev_entry_count = prev_entry.get("entry_count", 0)
             full_rebuild = force or content_changed
 
             base_meta = {

@@ -27,6 +27,14 @@ def test_config_from_file():
     assert cfg.palace_path == "/custom/palace"
 
 
+def test_non_dict_config_file_uses_defaults(tmp_path):
+    with open(tmp_path / "config.json", "w") as f:
+        json.dump(["not", "a", "config", "dict"], f)
+    cfg = MempalaceConfig(config_dir=str(tmp_path))
+    assert "palace" in cfg.palace_path
+    assert cfg.collection_name == "mempalace_drawers"
+
+
 def test_embedding_device_defaults_to_auto(monkeypatch):
     monkeypatch.delenv("MEMPALACE_EMBEDDING_DEVICE", raising=False)
     cfg = MempalaceConfig(config_dir=tempfile.mkdtemp())

@@ -303,6 +303,8 @@ class MempalaceConfig:
                     self._file_config = json.load(f)
             except (json.JSONDecodeError, OSError):
                 self._file_config = {}
+            if not isinstance(self._file_config, dict):
+                self._file_config = {}
 
     @property
     def palace_path(self):
@@ -331,7 +333,9 @@ class MempalaceConfig:
         if self._people_map_file.exists():
             try:
                 with open(self._people_map_file, "r") as f:
-                    return json.load(f)
+                    people_map = json.load(f)
+                    if isinstance(people_map, dict):
+                        return people_map
             except (json.JSONDecodeError, OSError):
                 pass
         return self._file_config.get("people_map", {})

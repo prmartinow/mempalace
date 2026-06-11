@@ -25,6 +25,12 @@ def test_people_map_bad_json(tmp_path):
     assert cfg.people_map == {}
 
 
+def test_people_map_non_dict_json(tmp_path):
+    (tmp_path / "people_map.json").write_text(json.dumps(["alice", "Alice"]), encoding="utf-8")
+    cfg = MempalaceConfig(config_dir=str(tmp_path))
+    assert cfg.people_map == {}
+
+
 def test_people_map_missing(tmp_path):
     cfg = MempalaceConfig(config_dir=str(tmp_path))
     assert cfg.people_map == {}

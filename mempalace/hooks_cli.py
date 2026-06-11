@@ -121,6 +121,16 @@ def _sanitize_session_id(session_id: str) -> str:
     return sanitized or "unknown"
 
 
+def _theme_tag(themes) -> str:
+    """Format saved-memory themes for hook notifications."""
+    if not isinstance(themes, list):
+        return ""
+    cleaned = [theme.strip() for theme in themes if isinstance(theme, str) and theme.strip()]
+    if not cleaned:
+        return ""
+    return " \u2014 " + ", ".join(cleaned)
+
+
 def _validate_transcript_path(transcript_path: str) -> Path:
     """Validate and resolve a transcript path, rejecting paths outside expected roots.
 
@@ -953,11 +963,7 @@ def hook_stop(data: dict, harness: str):
                     last_save_file.write_text(str(exchange_count), encoding="utf-8")
                 except OSError:
                     pass
-                themes = result.get("themes", [])
-                if themes:
-                    tag = " \u2014 " + ", ".join(themes)
-                else:
-                    tag = ""
+                tag = _theme_tag(result.get("themes", []))
                 _output(
                     {
                         "systemMessage": f"\u2726 {count} memories woven into the palace{tag}",

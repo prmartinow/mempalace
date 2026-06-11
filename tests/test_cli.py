@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 
 from mempalace.cli import (
+    cmd_bulk_add_jsonl,
     cmd_compress,
     cmd_hook,
     cmd_init,
@@ -143,6 +144,118 @@ def test_cmd_search_error_exits(mock_config_cls):
         with pytest.raises(SystemExit) as exc_info:
             cmd_search(args)
         assert exc_info.value.code == 1
+
+
+# ── cmd_bulk_add_jsonl ─────────────────────────────────────────────────
+
+
+@patch("mempalace.cli.MempalaceConfig")
+def test_cmd_bulk_add_jsonl_upserts_records_from_stdin(mock_config_cls, monkeypatch, capsys):
+    mock_config_cls.return_value.palace_path = "/fake/palace"
+    collection = MagicMock()
+    collection.get.return_value = {"ids": []}
+    payload = (
+        '{"id":"codex_1","wing":"codex","room":"session-history",'
+        '"content":"remember this","source_file":"/tmp/session.jsonl",'
+        '"metadata":{"session_id":"abc","message_ordinal":7}}'
+        "\n"
+    )
+    monkeypatch.setattr(sys, "stdin", MagicMock(readline=None))
+    sys.stdin.__iter__.return_value = iter(payload.splitlines(True))
+    args = argparse.Namespace(
+        palace=None,
+        input="-",
+        wing=None,
+        room=None,
+        batch_size=10,
+        progress=False,
+        dry_run=False,
+        json=True,
+    )
+    with patch("mempalace.palace.get_collection", return_value=collection):
+        cmd_bulk_add_jsonl(args)
+    collection.get.assert_called_once_with(ids=["codex_1"], include=[])
+    collection.upsert.assert_called_once()
+    call_args = collection.upsert.call_args.kwargs
+    assert call_args["ids"] == ["codex_1"]
+    assert call_args["documents"] == ["remember this"]
+    assert call_args["metadatas"][0]["wing"] == "codex"
+    assert call_args["metadatas"][0]["room"] == "session-history"
+    assert call_args["metadatas"][0]["session_id"] == "abc"
+    assert call_args["metadatas"][0]["message_ordinal"] == 7
+    output = capsys.readouterr().out
+    assert '"records_upserted": 1' in output
+    assert '"records_added": 1' in output
+    assert '"records_already_present": 0' in output
+    assert '"batches_flushed": 1' in output
+
+
+@patch("mempalace.cli.MempalaceConfig")
+def test_cmd_bulk_add_jsonl_progress_goes_to_stderr(mock_config_cls, monkeypatch, capsys):
+    mock_config_cls.return_value.palace_path = "/fake/palace"
+    collection = MagicMock()
+    collection.get.return_value = {"ids": []}
+    payload = (
+        '{"id":"codex_1","wing":"codex","room":"session-history",'
+        '"content":"remember this","source_file":"/tmp/session.jsonl"}\n'
+        '{"id":"codex_2","wing":"codex","room":"session-history",'
+        '"content":"remember that","source_file":"/tmp/session.jsonl"}\n'
+    )
+    monkeypatch.setattr(sys, "stdin", MagicMock(readline=None))
+    sys.stdin.__iter__.return_value = iter(payload.splitlines(True))
+    args = argparse.Namespace(
+        palace=None,
+        input="-",
+        wing=None,
+        room=None,
+        batch_size=1,
+        progress=True,
+        dry_run=False,
+        json=True,
+    )
+    with patch("mempalace.palace.get_collection", return_value=collection):
+        cmd_bulk_add_jsonl(args)
+
+    captured = capsys.readouterr()
+    assert '"records_upserted": 2' in captured.out
+    assert "mempalace bulk-add-jsonl: flushing batch=1 batch_size=1" in captured.err
+    assert "mempalace bulk-add-jsonl: flushed batch=2 batch_size=1" in captured.err
+
+
+@patch("mempalace.cli.MempalaceConfig")
+def test_cmd_bulk_add_jsonl_skip_unchanged_existing_record(mock_config_cls, monkeypatch, capsys):
+    mock_config_cls.return_value.palace_path = "/fake/palace"
+    collection = MagicMock()
+    collection.get.return_value = {"ids": ["codex_1"], "metadatas": [{"input_hash": "same"}]}
+    payload = (
+        '{"id":"codex_1","wing":"codex","room":"session-history",'
+        '"content":"remember this","source_file":"/tmp/session.jsonl",'
+        '"metadata":{"input_hash":"same","session_id":"abc"}}'
+        "\n"
+    )
+    monkeypatch.setattr(sys, "stdin", MagicMock(readline=None))
+    sys.stdin.__iter__.return_value = iter(payload.splitlines(True))
+    args = argparse.Namespace(
+        palace=None,
+        input="-",
+        wing=None,
+        room=None,
+        batch_size=10,
+        progress=False,
+        skip_unchanged=True,
+        dry_run=False,
+        json=True,
+    )
+    with patch("mempalace.palace.get_collection", return_value=collection):
+        cmd_bulk_add_jsonl(args)
+
+    collection.get.assert_called_once_with(ids=["codex_1"], include=["metadatas"])
+    collection.upsert.assert_not_called()
+    output = capsys.readouterr().out
+    assert '"records_upserted": 0' in output
+    assert '"records_added": 0' in output
+    assert '"records_already_present": 1' in output
+    assert '"records_skipped_unchanged": 1' in output
 
 
 # ── cmd_instructions ───────────────────────────────────────────────────
@@ -819,6 +932,15 @@ def test_main_instructions_no_subcommand_prints_help(capsys):
 def test_main_instructions_dispatches():
     with (
         patch("sys.argv", ["mempalace", "instructions", "help"]),
+        patch("mempalace.cli.cmd_instructions") as mock_cmd,
+    ):
+        main()
+        mock_cmd.assert_called_once()
+
+
+def test_main_instructions_codex_search_dispatches():
+    with (
+        patch("sys.argv", ["mempalace", "instructions", "codex-search"]),
         patch("mempalace.cli.cmd_instructions") as mock_cmd,
     ):
         main()

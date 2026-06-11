@@ -9,6 +9,7 @@ This file is RED-first. The corresponding implementation lives in
 ``mempalace/hallways.py`` and is written to make these tests pass.
 """
 
+import json
 from unittest.mock import MagicMock, patch
 
 
@@ -48,6 +49,27 @@ class TestHallwayStorage:
     def test_load_hallways_corrupt_file_returns_empty_list(self, tmp_path, monkeypatch):
         hallway_file = _use_tmp_hallway_file(monkeypatch, tmp_path)
         hallway_file.write_text("{not valid json", encoding="utf-8")
+        assert hallways_mod._load_hallways() == []
+
+    def test_load_hallways_ignores_malformed_records(self, tmp_path, monkeypatch):
+        hallway_file = _use_tmp_hallway_file(monkeypatch, tmp_path)
+        hallway_file.write_text(
+            json.dumps(
+                {
+                    "hallways": [
+                        {"id": "h1", "wing": "wing_aya"},
+                        "not a hallway",
+                        ["also", "not", "a", "hallway"],
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert hallways_mod._load_hallways() == [{"id": "h1", "wing": "wing_aya"}]
+
+    def test_load_hallways_rejects_non_list_payload(self, tmp_path, monkeypatch):
+        hallway_file = _use_tmp_hallway_file(monkeypatch, tmp_path)
+        hallway_file.write_text(json.dumps({"hallways": "not-a-list"}), encoding="utf-8")
         assert hallways_mod._load_hallways() == []
 
     def test_save_and_load_round_trip(self, tmp_path, monkeypatch):
@@ -458,3 +480,32 @@ class TestHallwayDynamicsIntegration:
         )
         assert after[0]["access_count"] == 33
         assert after[0]["stability"] == 1.9
+
+    def test_recompute_ignores_existing_record_with_malformed_entity_pair(
+        self, tmp_path, monkeypatch
+    ):
+        _use_tmp_hallway_file(monkeypatch, tmp_path)
+        hallways_mod._save_hallways(
+            [
+                {
+                    "id": "bad",
+                    "wing": "wing_aya",
+                    "entity_a": None,
+                    "entity_b": "Lumi",
+                    "strength": 9.9,
+                }
+            ]
+        )
+
+        col = _fake_collection(
+            [
+                {"wing": "wing_aya", "room": "diary", "entities": "Aya;Lumi"},
+                {"wing": "wing_aya", "room": "letters", "entities": "Aya;Lumi"},
+            ]
+        )
+        created = hallways_mod.compute_hallways_for_wing("wing_aya", col=col, min_count=2)
+
+        assert len(created) == 1
+        assert created[0]["entity_a"] == "Aya"
+        assert created[0]["entity_b"] == "Lumi"
+        assert created[0]["strength"] != 9.9

@@ -8,6 +8,7 @@ Check if MCP tools are available (look for mempalace_status in available tools).
 
 - If MCP is available: Call the mempalace_status tool to retrieve palace state.
 - If MCP is not available: Run the CLI command: mempalace status
+- For OpenAI Codex session coverage, run: mempalace codex status
 
 ## Step 2: Display Wing/Room/Drawer Counts
 

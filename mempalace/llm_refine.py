@@ -251,7 +251,7 @@ def _apply_classifications(
             target_bucket = "uncertain"
         updated = dict(entry)
         # Append the LLM's reason as a new signal so the user sees why it moved
-        signals = list(updated.get("signals", []))
+        signals = _coerce_signals(updated.get("signals"))
         signals.append(f"LLM: {label.lower()} — {reason}" if reason else f"LLM: {label.lower()}")
         updated["signals"] = signals
         if target_bucket != old_bucket:
@@ -281,6 +281,8 @@ def _build_corpus_origin_preamble(corpus_origin: dict | None) -> str:
     if not corpus_origin:
         return ""
     result = corpus_origin.get("result") or {}
+    if not isinstance(result, dict):
+        return ""
     if not result.get("likely_ai_dialogue"):
         return ""
 
@@ -294,7 +296,13 @@ def _build_corpus_origin_preamble(corpus_origin: dict | None) -> str:
             f"- The corpus author (the human user) is named '{user_name}'. "
             f"Treat this name as PERSON."
         )
-    personas = result.get("agent_persona_names") or []
+    personas_raw = result.get("agent_persona_names") or []
+    if isinstance(personas_raw, str):
+        personas = [personas_raw.strip()] if personas_raw.strip() else []
+    elif isinstance(personas_raw, list):
+        personas = [p.strip() for p in personas_raw if isinstance(p, str) and p.strip()]
+    else:
+        personas = []
     if personas:
         lines.append(
             "- The user has assigned these persona names to AI agents in "
@@ -308,15 +316,23 @@ def _build_corpus_origin_preamble(corpus_origin: dict | None) -> str:
     return "\n".join(lines)
 
 
+def _coerce_signals(value) -> list[str]:
+    if isinstance(value, str):
+        return [value] if value else []
+    if isinstance(value, list):
+        return [signal for signal in value if isinstance(signal, str) and signal]
+    return []
+
+
 def _is_authoritative_person(entry: dict) -> bool:
     """Return True for git-author people that should not be second-guessed."""
-    signals = " ".join(entry.get("signals", [])).lower()
+    signals = " ".join(_coerce_signals(entry.get("signals"))).lower()
     return "commit" in signals and "repo" in signals
 
 
 def _is_authoritative_project(entry: dict) -> bool:
     """Return True for manifest/git-backed projects that are already source-backed."""
-    signals = " ".join(entry.get("signals", [])).lower()
+    signals = " ".join(_coerce_signals(entry.get("signals"))).lower()
     manifest_markers = ("package.json", "pyproject.toml", "cargo.toml", "go.mod")
     return any(marker in signals for marker in manifest_markers) or "commit" in signals
 

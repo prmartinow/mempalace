@@ -129,6 +129,30 @@ _HNSW_BLOAT_GUARD = {
     "hnsw:sync_threshold": 50_000,
 }
 
+# Closets are a compact pointer layer, not the large drawer corpus. Reusing the
+# drawer-sized thresholds leaves small closet collections with no persisted HNSW
+# metadata, which then looks like a stale partial flush on the next cold start.
+_HNSW_CLOSET_GUARD = {
+    "hnsw:batch_size": 10,
+    "hnsw:sync_threshold": 2,
+}
+
+
+def _hnsw_guard_for_collection(collection_name: str) -> dict[str, int]:
+    if collection_name == "mempalace_closets" or collection_name.startswith(
+        "mempalace_closets__"
+    ):
+        return _HNSW_CLOSET_GUARD
+    return _HNSW_BLOAT_GUARD
+
+
+def _hnsw_metadata_for_collection(collection_name: str, hnsw_space: str) -> dict[str, Any]:
+    return {
+        "hnsw:space": hnsw_space,
+        "hnsw:num_threads": 1,
+        **_hnsw_guard_for_collection(collection_name),
+    }
+
 # Missing index_metadata.pickle is normal only while a segment is still fresh
 # or effectively empty. Once data_level0.bin has non-trivial payload, a
 # missing metadata pickle means the segment was interrupted after writing HNSW
@@ -254,11 +278,14 @@ def quarantine_stale_hnsw(palace_path: str, stale_seconds: float = 300.0) -> lis
         return []
 
     for name in entries:
-        if "-" not in name or name.startswith(".") or ".drift-" in name:
+        if "-" not in name or name.startswith(".") or ".drift-" in name or ".corrupt-" in name:
             continue
 
         seg_dir = os.path.join(palace_path, name)
         if not os.path.isdir(seg_dir):
+            continue
+        if _vector_segment_is_unreferenced(palace_path, name):
+            logger.debug("Skipping orphan HNSW segment dir not referenced by sqlite: %s", seg_dir)
             continue
 
         hnsw_bin = os.path.join(seg_dir, "data_level0.bin")
@@ -274,6 +301,18 @@ def quarantine_stale_hnsw(palace_path: str, stale_seconds: float = 300.0) -> lis
         payload_corrupt = payload_ratio is not None and payload_ratio > _HNSW_LINK_TO_DATA_MAX_RATIO
 
         if not payload_corrupt and sqlite_mtime - hnsw_mtime < stale_seconds:
+            continue
+
+        if not payload_corrupt and _segment_is_unflushed_below_sync_threshold(
+            palace_path, name, seg_dir
+        ):
+            logger.info(
+                "HNSW mtime gap %.0fs on %s exceeds threshold but the segment "
+                "has not reached its collection sync threshold yet — flush-lag, "
+                "not corruption. Leaving in place.",
+                sqlite_mtime - hnsw_mtime,
+                seg_dir,
+            )
             continue
 
         # Stage 2: integrity gate. Mtime drift alone is not corruption because
@@ -316,6 +355,89 @@ def quarantine_stale_hnsw(palace_path: str, stale_seconds: float = 300.0) -> lis
             logger.exception("Failed to quarantine corrupt HNSW segment %s", seg_dir)
 
     return moved
+
+
+def _collection_name_for_vector_segment(palace_path: str, segment_id: str) -> Optional[str]:
+    db_path = os.path.join(palace_path, "chroma.sqlite3")
+    if not os.path.isfile(db_path):
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            row = conn.execute(
+                """
+                SELECT c.name
+                FROM segments s
+                JOIN collections c ON s.collection = c.id
+                WHERE s.id = ? AND s.scope = 'VECTOR'
+                LIMIT 1
+                """,
+                (segment_id,),
+            ).fetchone()
+            return str(row[0]) if row and row[0] is not None else None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+
+
+def _vector_segment_is_unreferenced(palace_path: str, segment_id: str) -> bool:
+    """Return True only when sqlite is readable and has no VECTOR segment row."""
+
+    db_path = os.path.join(palace_path, "chroma.sqlite3")
+    if not os.path.isfile(db_path):
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            row = conn.execute(
+                """
+                SELECT 1
+                FROM segments
+                WHERE id = ? AND scope = 'VECTOR'
+                LIMIT 1
+                """,
+                (segment_id,),
+            ).fetchone()
+            return row is None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def _segment_is_unflushed_below_sync_threshold(
+    palace_path: str, segment_id: str, seg_dir: str
+) -> bool:
+    """Return True when missing HNSW metadata is expected flush-lag.
+
+    Chroma does not necessarily write ``index_metadata.pickle`` until a
+    collection reaches ``hnsw:sync_threshold``. A non-trivial
+    ``data_level0.bin`` without metadata is therefore normal for small
+    collections below that threshold and should not be quarantined as a
+    partial write.
+    """
+
+    if os.path.isfile(os.path.join(seg_dir, "index_metadata.pickle")):
+        return False
+    data_path = os.path.join(seg_dir, "data_level0.bin")
+    try:
+        if (
+            not os.path.isfile(data_path)
+            or os.path.getsize(data_path) <= _HNSW_MISSING_METADATA_DATA_FLOOR
+        ):
+            return False
+    except OSError:
+        return False
+
+    collection_name = _collection_name_for_vector_segment(palace_path, segment_id)
+    if not collection_name:
+        return False
+    sqlite_count = _sqlite_embedding_count(palace_path, collection_name)
+    if sqlite_count is None:
+        return False
+    sync_threshold = _read_sync_threshold(palace_path, collection_name)
+    return sqlite_count < sync_threshold
 
 
 def _vector_segment_id(palace_path: str, collection_name: str) -> Optional[str]:
@@ -478,23 +600,12 @@ _HNSW_DIVERGENCE_FALLBACK_FLOOR = 2000
 _HNSW_DIVERGENCE_FRACTION = 0.10
 
 
-def _read_sync_threshold(palace_path: str, collection_name: str) -> int:
-    """Return the ``hnsw:sync_threshold`` for a collection, or 1000 default.
+def _read_configured_sync_threshold(palace_path: str, collection_name: str) -> Optional[int]:
+    """Return the configured ``hnsw:sync_threshold`` for a collection, if present."""
 
-    The configured sync_threshold drives chromadb's HNSW flush cadence —
-    larger values mean fewer, bigger flushes (less index-bloat risk per
-    PR #1191) but also larger steady-state lag between
-    ``index_metadata.pickle`` and the live sqlite count. The divergence
-    probe scales its tolerance to ``2 × sync_threshold`` so that lag is
-    not mistaken for corruption.
-
-    Falls back to 1000 (chromadb's own default) if the collection has no
-    explicit setting — matches what older mempalace palaces were created
-    with before PR #1191.
-    """
     db_path = os.path.join(palace_path, "chroma.sqlite3")
     if not os.path.isfile(db_path):
-        return 1000
+        return None
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
@@ -511,12 +622,29 @@ def _read_sync_threshold(palace_path: str, collection_name: str) -> int:
             row = cur.fetchone()
             if row and row[0] is not None:
                 return int(row[0])
-            return 1000
+            return None
         finally:
             conn.close()
     except Exception:
-        logger.debug("_read_sync_threshold failed", exc_info=True)
-        return 1000
+        logger.debug("_read_configured_sync_threshold failed", exc_info=True)
+        return None
+
+
+def _read_sync_threshold(palace_path: str, collection_name: str) -> int:
+    """Return the ``hnsw:sync_threshold`` for a collection, or 1000 default.
+
+    The configured sync_threshold drives chromadb's HNSW flush cadence —
+    larger values mean fewer, bigger flushes (less index-bloat risk per
+    PR #1191) but also larger steady-state lag between
+    ``index_metadata.pickle`` and the live sqlite count. The divergence
+    probe scales its tolerance to ``2 × sync_threshold`` so that lag is
+    not mistaken for corruption.
+
+    Falls back to 1000 (chromadb's own default) if the collection has no
+    explicit setting — matches what older mempalace palaces were created
+    with before PR #1191.
+    """
+    return _read_configured_sync_threshold(palace_path, collection_name) or 1000
 
 
 def hnsw_capacity_status(palace_path: str, collection_name: str = "mempalace_drawers") -> dict:
@@ -564,10 +692,16 @@ def hnsw_capacity_status(palace_path: str, collection_name: str = "mempalace_dra
         hnsw_count = _hnsw_element_count(palace_path, seg_id)
         out["hnsw_count"] = hnsw_count
 
-        sync_threshold = _read_sync_threshold(palace_path, collection_name)
-        # Two synchronization windows worth — see comment above
-        # _HNSW_DIVERGENCE_FALLBACK_FLOOR for the rationale.
-        divergence_floor = max(_HNSW_DIVERGENCE_FALLBACK_FLOOR, 2 * sync_threshold)
+        configured_sync_threshold = _read_configured_sync_threshold(palace_path, collection_name)
+        sync_threshold = configured_sync_threshold or 1000
+        # Two synchronization windows worth. Use the legacy 2000 floor only
+        # when no collection metadata exists; explicit small sync thresholds
+        # such as closets must not hide a collapsed HNSW index.
+        divergence_floor = (
+            _HNSW_DIVERGENCE_FALLBACK_FLOOR
+            if configured_sync_threshold is None
+            else 2 * sync_threshold
+        )
 
         if hnsw_count is None:
             # No pickle yet, so this probe cannot measure HNSW capacity.
@@ -577,6 +711,17 @@ def hnsw_capacity_status(palace_path: str, collection_name: str = "mempalace_dra
             # so MCP does not globally disable vectors on an inconclusive
             # signal. Corrupt/invalid metadata, when present, is handled by
             # quarantine_invalid_hnsw_metadata before Chroma opens.
+            if configured_sync_threshold is not None and sqlite_count > divergence_floor:
+                out["status"] = "diverged"
+                out["diverged"] = True
+                out["divergence"] = sqlite_count
+                out["message"] = (
+                    "HNSW metadata has not been flushed, but sqlite has "
+                    f"{sqlite_count:,} embeddings past the configured "
+                    f"sync-threshold window ({divergence_floor:,}). "
+                    "Run `mempalace repair` to rebuild."
+                )
+                return out
             out["message"] = (
                 "HNSW capacity unavailable: metadata has not been flushed; "
                 "leaving vector search enabled"
@@ -708,7 +853,9 @@ def _missing_dimensionality_appears_recoverable(
         return False
 
     label_count = len(id_to_label)
-    if int(total) != label_count or len(label_to_id) != label_count:
+    # Chroma's total_elements_added is a monotonic label allocator, not the
+    # live HNSW count. Updates/deletes can leave it greater than id_to_label.
+    if int(total) < label_count or len(label_to_id) != label_count:
         return False
     try:
         return all(label_to_id.get(label) == item_id for item_id, label in id_to_label.items())
@@ -736,6 +883,9 @@ def quarantine_invalid_hnsw_metadata(palace_path: str) -> list[str]:
             continue
         seg_dir = os.path.join(palace_path, name)
         if not os.path.isdir(seg_dir):
+            continue
+        if _vector_segment_is_unreferenced(palace_path, name):
+            logger.debug("Skipping orphan HNSW segment dir not referenced by sqlite: %s", seg_dir)
             continue
 
         meta_path = os.path.join(seg_dir, "index_metadata.pickle")
@@ -1459,11 +1609,7 @@ class ChromaBackend(BaseBackend):
             except _ChromaNotFoundError:
                 collection = client.create_collection(
                     collection_name,
-                    metadata={
-                        "hnsw:space": hnsw_space,
-                        "hnsw:num_threads": 1,
-                        **_HNSW_BLOAT_GUARD,
-                    },
+                    metadata=_hnsw_metadata_for_collection(collection_name, hnsw_space),
                     **ef_kwargs,
                 )
             except ValueError as e:
@@ -1534,11 +1680,7 @@ class ChromaBackend(BaseBackend):
         ef_kwargs = {"embedding_function": ef} if ef is not None else {}
         collection = self._client(palace_path).create_collection(
             collection_name,
-            metadata={
-                "hnsw:space": hnsw_space,
-                "hnsw:num_threads": 1,
-                **_HNSW_BLOAT_GUARD,
-            },
+            metadata=_hnsw_metadata_for_collection(collection_name, hnsw_space),
             **ef_kwargs,
         )
         return ChromaCollection(collection, palace_path=palace_path)

@@ -310,7 +310,8 @@ class EntityRegistry:
         if path.exists():
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-                return cls(data, path)
+                if isinstance(data, dict):
+                    return cls(data, path)
             except (json.JSONDecodeError, OSError):
                 pass
         return cls(cls._empty(), path)

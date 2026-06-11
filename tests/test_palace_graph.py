@@ -75,6 +75,19 @@ class TestBuildGraph:
         assert "auth" in nodes
         assert nodes["auth"]["count"] == 2
 
+    def test_malformed_metadata_does_not_crash(self):
+        col = _make_fake_collection(
+            [
+                {"room": "auth", "wing": "wing_code", "hall": "security", "date": "2026-01-01"},
+                "not metadata",
+                ["also", "not", "metadata"],
+                {"room": "auth", "wing": "wing_code", "hall": "security", "date": "2026-01-02"},
+            ]
+        )
+        nodes, _edges = build_graph(col=col)
+        assert "auth" in nodes
+        assert nodes["auth"]["count"] == 2
+
     def test_single_wing_no_edges(self):
         col = _make_fake_collection(
             [

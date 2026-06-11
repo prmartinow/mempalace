@@ -688,44 +688,33 @@ class TestReadTools:
 
     def test_status_with_data(self, monkeypatch, config, palace_path, seeded_collection, kg):
         _patch_mcp_server(monkeypatch, config, kg)
+        from mempalace import mcp_server
         from mempalace.mcp_server import tool_status
 
+        def fail_get_collection(*_args, **_kwargs):
+            raise AssertionError("tool_status must not open ChromaDB")
+
+        monkeypatch.setattr(mcp_server, "_get_collection", fail_get_collection)
         result = tool_status()
         assert result["total_drawers"] == 4
         assert "project" in result["wings"]
         assert "notes" in result["wings"]
 
     def test_status_handles_none_metadata_without_partial(
-        self, monkeypatch, config, palace_path, kg
+        self, monkeypatch, config, palace_path, collection, kg
     ):
-        """tool_status must not crash or go partial when the metadata cache
-        returns a ``None`` entry — palaces can contain drawers with no
-        metadata (older mining paths, third-party writes). Before the guard,
-        ``m.get("wing")`` raised AttributeError mid-tally and the result
-        carried ``"error"`` + ``"partial": True`` even though the data was
-        perfectly fetchable."""
-        from unittest.mock import patch as _patch
+        """Drawers with no wing/room metadata are counted as unknown."""
 
         _patch_mcp_server(monkeypatch, config, kg)
+        collection.add(ids=["no-meta"], documents=["unfiled drawer"])
         from mempalace.mcp_server import tool_status
 
-        # Inject a metadata cache where one entry is None
-        with _patch("mempalace.mcp_server._get_collection") as mock_get_col:
-            fake_col = type("C", (), {"count": lambda self: 2})()
-            mock_get_col.return_value = fake_col
-            with _patch(
-                "mempalace.mcp_server._get_cached_metadata",
-                return_value=[{"wing": "proj", "room": "r"}, None],
-            ):
-                result = tool_status()
-
-        # The None-metadata drawer falls under 'unknown/unknown' — no crash,
-        # no partial flag.
+        result = tool_status()
         assert "error" not in result
         assert result.get("partial") is not True
-        assert result["total_drawers"] == 2
-        assert result["wings"].get("proj") == 1
+        assert result["total_drawers"] == 1
         assert result["wings"].get("unknown") == 1
+        assert result["rooms"].get("unknown") == 1
 
     def test_list_wings(self, monkeypatch, config, palace_path, seeded_collection, kg):
         _patch_mcp_server(monkeypatch, config, kg)

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from mempalace.llm_client import LLMError, LLMResponse
 from mempalace.llm_refine import (
     _apply_classifications,
+    _build_corpus_origin_preamble,
     _build_user_prompt,
     _collect_contexts,
     _extract_json_candidates,
@@ -180,6 +181,22 @@ def test_parse_response_accepts_top_level_list():
     assert out["Y"][0] == "PERSON"
 
 
+# ── _build_corpus_origin_preamble ──────────────────────────────────────
+
+
+def test_corpus_origin_preamble_ignores_malformed_result():
+    preamble = _build_corpus_origin_preamble({"result": "not-a-dict"})
+    assert preamble == ""
+
+
+def test_corpus_origin_preamble_treats_single_persona_string_as_one_name():
+    preamble = _build_corpus_origin_preamble(
+        {"result": {"likely_ai_dialogue": True, "agent_persona_names": "Claude"}}
+    )
+    assert "Claude" in preamble
+    assert "C, l, a, u, d, e" not in preamble
+
+
 # ── _apply_classifications ──────────────────────────────────────────────
 
 
@@ -270,6 +287,27 @@ def test_apply_classifications_appends_reason_signal():
     new, _, _ = _apply_classifications(detected, decisions)
     assert any("LLM: person" in s for s in new["people"][0]["signals"])
     assert any("spoken of by name" in s for s in new["people"][0]["signals"])
+
+
+def test_apply_classifications_handles_malformed_existing_signals():
+    detected = {
+        "people": [],
+        "projects": [],
+        "uncertain": [
+            {
+                "name": "Foo",
+                "type": "uncertain",
+                "confidence": 0.4,
+                "frequency": 5,
+                "signals": None,
+            }
+        ],
+    }
+    decisions = {"Foo": ("PERSON", "spoken of by name")}
+    new, reclass, dropped = _apply_classifications(detected, decisions)
+    assert reclass == 1
+    assert dropped == 0
+    assert any("LLM: person" in s for s in new["people"][0]["signals"])
 
 
 def test_apply_classifications_topic_goes_to_topics_bucket():
@@ -379,6 +417,13 @@ def test_is_authoritative_project_requires_manifest_or_git_signal():
     assert _is_authoritative_project({"signals": ["package.json, 12 of your commits"]})
     assert _is_authoritative_project({"signals": ["57 commits (none by you)"]})
     assert not _is_authoritative_project({"signals": ["code file reference (5x)"]})
+
+
+def test_authoritative_checks_tolerate_malformed_signals():
+    assert not _is_authoritative_person({"signals": None})
+    assert _is_authoritative_person({"signals": ["commit", 123, "repo"]})
+    assert _is_authoritative_person({"signals": "commit repo"})
+    assert _is_authoritative_project({"signals": "package.json"})
 
 
 # ── refine_entities ─────────────────────────────────────────────────────

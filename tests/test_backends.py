@@ -426,6 +426,39 @@ def test_chroma_backend_create_collection_sets_hnsw_bloat_guard(tmp_path):
     assert col.metadata.get("hnsw:sync_threshold") == 50_000
 
 
+def test_chroma_backend_sets_closets_hnsw_flush_guard_on_creation(tmp_path):
+    """Closets are small enough that drawer-sized flush thresholds never settle.
+
+    The closet collection needs prompt HNSW metadata flushes so cold-start
+    quarantine does not repeatedly mistake normal unflushed state for a partial
+    write.
+    """
+    palace_path = tmp_path / "palace"
+
+    ChromaBackend().get_collection(
+        str(palace_path),
+        collection_name="mempalace_closets",
+        create=True,
+    )
+
+    client = chromadb.PersistentClient(path=str(palace_path))
+    col = client.get_collection("mempalace_closets")
+    assert col.metadata.get("hnsw:batch_size") == 10
+    assert col.metadata.get("hnsw:sync_threshold") == 2
+
+
+def test_chroma_backend_create_collection_sets_closets_hnsw_flush_guard(tmp_path):
+    """The legacy create_collection() path must also use closet-sized flushes."""
+    palace_path = tmp_path / "palace"
+
+    ChromaBackend().create_collection(str(palace_path), "mempalace_closets")
+
+    client = chromadb.PersistentClient(path=str(palace_path))
+    col = client.get_collection("mempalace_closets")
+    assert col.metadata.get("hnsw:batch_size") == 10
+    assert col.metadata.get("hnsw:sync_threshold") == 2
+
+
 def test_get_collection_create_true_is_idempotent(tmp_path):
     """Calling get_collection(create=True) twice on the same name must not crash.
 
@@ -741,6 +774,124 @@ def test_quarantine_stale_hnsw_renames_missing_metadata_with_nontrivial_data(tmp
     assert (drift_dirs[0] / "data_level0.bin").exists()
 
 
+def _seed_collection_sqlite_for_segment(
+    palace: Path,
+    *,
+    collection_name: str,
+    vector_segment_id: str,
+    embedding_count: int,
+    sync_threshold: int,
+) -> None:
+    with closing(sqlite3.connect(str(palace / "chroma.sqlite3"))) as conn:
+        conn.execute("CREATE TABLE collections (id TEXT PRIMARY KEY, name TEXT)")
+        conn.execute("CREATE TABLE segments (id TEXT PRIMARY KEY, scope TEXT, collection TEXT)")
+        conn.execute(
+            "CREATE TABLE collection_metadata "
+            "(collection_id TEXT, key TEXT, int_value INTEGER, str_value TEXT)"
+        )
+        conn.execute("CREATE TABLE embeddings (id TEXT PRIMARY KEY, segment_id TEXT)")
+        conn.execute("INSERT INTO collections (id, name) VALUES ('c1', ?)", (collection_name,))
+        conn.execute(
+            "INSERT INTO segments (id, scope, collection) VALUES (?, 'VECTOR', 'c1')",
+            (vector_segment_id,),
+        )
+        conn.execute(
+            "INSERT INTO segments (id, scope, collection) VALUES ('meta-seg', 'METADATA', 'c1')"
+        )
+        conn.execute(
+            "INSERT INTO collection_metadata "
+            "(collection_id, key, int_value, str_value) "
+            "VALUES ('c1', 'hnsw:sync_threshold', ?, NULL)",
+            (sync_threshold,),
+        )
+        conn.executemany(
+            "INSERT INTO embeddings (id, segment_id) VALUES (?, 'meta-seg')",
+            [(f"e{i}",) for i in range(embedding_count)],
+        )
+        conn.commit()
+
+
+def test_quarantine_stale_hnsw_leaves_unflushed_segment_below_sync_threshold(tmp_path):
+    """Missing metadata below sync_threshold is expected Chroma flush-lag."""
+
+    now = 1_700_000_000.0
+    palace, seg = _make_palace_with_segment(
+        tmp_path,
+        hnsw_mtime=now - 7200,
+        sqlite_mtime=now,
+        meta_bytes=None,
+    )
+    (seg / "data_level0.bin").write_bytes(b"\0" * (_HNSW_MISSING_METADATA_DATA_FLOOR + 1))
+    _seed_collection_sqlite_for_segment(
+        palace,
+        collection_name="mempalace_closets",
+        vector_segment_id=seg.name,
+        embedding_count=1,
+        sync_threshold=2,
+    )
+    os.utime(seg / "data_level0.bin", (now - 7200, now - 7200))
+    os.utime(palace / "chroma.sqlite3", (now, now))
+
+    moved = quarantine_stale_hnsw(str(palace), stale_seconds=3600.0)
+
+    assert moved == []
+    assert seg.exists()
+
+
+def test_quarantine_stale_hnsw_renames_missing_metadata_at_sync_threshold(tmp_path):
+    """Once a collection has reached sync_threshold, missing metadata is suspect."""
+
+    now = 1_700_000_000.0
+    palace, seg = _make_palace_with_segment(
+        tmp_path,
+        hnsw_mtime=now - 7200,
+        sqlite_mtime=now,
+        meta_bytes=None,
+    )
+    (seg / "data_level0.bin").write_bytes(b"\0" * (_HNSW_MISSING_METADATA_DATA_FLOOR + 1))
+    _seed_collection_sqlite_for_segment(
+        palace,
+        collection_name="mempalace_closets",
+        vector_segment_id=seg.name,
+        embedding_count=2,
+        sync_threshold=2,
+    )
+    os.utime(seg / "data_level0.bin", (now - 7200, now - 7200))
+    os.utime(palace / "chroma.sqlite3", (now, now))
+
+    moved = quarantine_stale_hnsw(str(palace), stale_seconds=3600.0)
+
+    assert len(moved) == 1
+    assert not seg.exists()
+
+
+def test_quarantine_stale_hnsw_skips_unreferenced_segment_dir(tmp_path):
+    """Orphan HNSW dirs are not opened by Chroma and should not churn."""
+
+    now = 1_700_000_000.0
+    palace, seg = _make_palace_with_segment(
+        tmp_path,
+        hnsw_mtime=now - 7200,
+        sqlite_mtime=now,
+        meta_bytes=None,
+    )
+    (seg / "data_level0.bin").write_bytes(b"\0" * (_HNSW_MISSING_METADATA_DATA_FLOOR + 1))
+    _seed_collection_sqlite_for_segment(
+        palace,
+        collection_name="mempalace_closets",
+        vector_segment_id="live-segment-not-this-dir",
+        embedding_count=2,
+        sync_threshold=2,
+    )
+    os.utime(seg / "data_level0.bin", (now - 7200, now - 7200))
+    os.utime(palace / "chroma.sqlite3", (now, now))
+
+    moved = quarantine_stale_hnsw(str(palace), stale_seconds=3600.0)
+
+    assert moved == []
+    assert seg.exists()
+
+
 def test_quarantine_stale_hnsw_renames_truncated_metadata(tmp_path):
     """Segment with a truncated (under-floor-size) metadata file is
     quarantined — shape of a partial-flush during process kill."""
@@ -789,6 +940,27 @@ def test_quarantine_stale_hnsw_skips_already_quarantined(tmp_path):
     moved = quarantine_stale_hnsw(str(palace), stale_seconds=3600.0)
     assert moved == []
     assert drift.exists()
+
+
+def test_quarantine_stale_hnsw_skips_already_corrupt_quarantined(tmp_path):
+    """Directories already named with ``.corrupt-`` suffix are never re-renamed."""
+
+    now = 1_700_000_000.0
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    (palace / "chroma.sqlite3").write_text("")
+    os.utime(palace / "chroma.sqlite3", (now, now))
+    corrupt = palace / "abcd-1234.corrupt-20260101-000000"
+    corrupt.mkdir()
+    (corrupt / "data_level0.bin").write_bytes(
+        b"\0" * (_HNSW_MISSING_METADATA_DATA_FLOOR + 1)
+    )
+    os.utime(corrupt / "data_level0.bin", (now - 99999, now - 99999))
+
+    moved = quarantine_stale_hnsw(str(palace), stale_seconds=3600.0)
+
+    assert moved == []
+    assert corrupt.exists()
 
 
 # ── make_client cold-start gate ──────────────────────────────────────────
@@ -889,11 +1061,11 @@ def test_make_client_quarantines_each_palace_independently(tmp_path, monkeypatch
 
 
 def test_client_quarantines_corrupt_segment_on_first_open(tmp_path, monkeypatch):
-    """The instance ``_client()`` path must run ``quarantine_stale_hnsw``
-    on first open, mirroring the ``make_client()`` static helper. Before
-    PR #1173's wiring was extended here, CLI mining / search / repair /
-    status all skipped the quarantine pass and would SIGSEGV on a stale
-    HNSW segment (#1121, #1132, #1263)."""
+    """The instance ``_client()`` path must run HNSW quarantine on first open,
+    mirroring the ``make_client()`` static helper. Before PR #1173's wiring
+    was extended here, CLI mining / search / repair / status all skipped the
+    quarantine pass and would SIGSEGV on a stale HNSW segment (#1121, #1132,
+    #1263)."""
     now = 1_700_000_000.0
     palace, seg = _make_palace_with_segment(
         tmp_path,
@@ -911,8 +1083,8 @@ def test_client_quarantines_corrupt_segment_on_first_open(tmp_path, monkeypatch)
         backend.close()
 
     assert not seg.exists(), "_client() should have quarantined the corrupt segment"
-    drift_dirs = [p for p in palace.iterdir() if ".drift-" in p.name]
-    assert len(drift_dirs) == 1
+    corrupt_dirs = [p for p in palace.iterdir() if ".corrupt-" in p.name]
+    assert len(corrupt_dirs) == 1
 
 
 def test_client_quarantines_only_on_first_call_per_palace(tmp_path, monkeypatch):
@@ -1073,6 +1245,32 @@ def test_quarantine_invalid_hnsw_metadata_keeps_consistent_missing_dimensionalit
     assert seg.exists()
 
 
+def test_quarantine_invalid_hnsw_metadata_keeps_monotonic_total_after_update(tmp_path):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    seg = palace / "abcd-1234-5678"
+    seg.mkdir()
+    (seg / "data_level0.bin").write_bytes(b"x" * 2048)
+    (seg / "link_lists.bin").write_bytes(b"x" * 128)
+    with open(seg / "index_metadata.pickle", "wb") as f:
+        pickle.dump(
+            {
+                "dimensionality": None,
+                "total_elements_added": 3,
+                "max_seq_id": None,
+                "id_to_label": {"a": 1, "b": 3},
+                "label_to_id": {1: "a", 3: "b"},
+                "id_to_seq_id": {},
+            },
+            f,
+        )
+
+    moved = quarantine_invalid_hnsw_metadata(str(palace))
+
+    assert moved == []
+    assert seg.exists()
+
+
 def test_quarantine_invalid_hnsw_metadata_renames_mismatched_missing_dimensionality(tmp_path):
     palace = tmp_path / "palace"
     palace.mkdir()
@@ -1166,6 +1364,27 @@ def test_quarantine_invalid_hnsw_metadata_rejects_unsafe_pickle(tmp_path):
     assert len(moved) == 1
     assert ".corrupt-" in moved[0]
     assert not seg.exists()
+
+
+def test_quarantine_invalid_hnsw_metadata_skips_unreferenced_segment_dir(tmp_path):
+    palace = tmp_path / "palace"
+    palace.mkdir()
+    seg = palace / "abcd-1234-5678"
+    seg.mkdir()
+    with open(seg / "index_metadata.pickle", "wb") as f:
+        pickle.dump({"dimensionality": None, "id_to_label": {"a": 1}}, f)
+    _seed_collection_sqlite_for_segment(
+        palace,
+        collection_name="mempalace_closets",
+        vector_segment_id="live-segment-not-this-dir",
+        embedding_count=2,
+        sync_threshold=2,
+    )
+
+    moved = quarantine_invalid_hnsw_metadata(str(palace))
+
+    assert moved == []
+    assert seg.exists()
 
 
 def test_quarantine_invalid_hnsw_metadata_skips_transient_read_errors(tmp_path, monkeypatch):

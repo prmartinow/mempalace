@@ -254,6 +254,16 @@ def test_split_file_creates_output(tmp_path):
         assert p.exists()
 
 
+def test_split_file_creates_missing_output_dir(tmp_path):
+    mega = _make_mega_file(tmp_path)
+    out_dir = tmp_path / "missing" / "output"
+    written = smf.split_file(str(mega), str(out_dir))
+    assert len(written) >= 2
+    assert out_dir.exists()
+    for p in written:
+        assert p.exists()
+
+
 def test_split_file_dry_run(tmp_path):
     mega = _make_mega_file(tmp_path)
     out_dir = tmp_path / "output"

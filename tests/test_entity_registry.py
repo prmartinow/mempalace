@@ -53,6 +53,14 @@ def test_load_from_nonexistent_dir(tmp_path):
     assert registry.ambiguous_flags == []
 
 
+def test_load_non_dict_registry_json_uses_empty_registry(tmp_path):
+    (tmp_path / "entity_registry.json").write_text('["not", "a", "registry"]', encoding="utf-8")
+    registry = EntityRegistry.load(config_dir=tmp_path)
+    assert registry.people == {}
+    assert registry.projects == []
+    assert registry.mode == "personal"
+
+
 def test_save_and_load_roundtrip(tmp_path):
     registry = EntityRegistry.load(config_dir=tmp_path)
     registry.seed(

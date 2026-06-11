@@ -16,20 +16,24 @@ AI memory system. Store everything, find anything. Local, free, no API key.
 
 ---
 
-## MCP Tools (19)
+## MCP Tools (30)
 
 ### Palace (read)
 - mempalace_status -- Palace status and stats
 - mempalace_list_wings -- List all wings
 - mempalace_list_rooms -- List rooms in a wing
 - mempalace_get_taxonomy -- Get the full taxonomy tree
+- mempalace_list_drawers -- List drawers by wing/room
+- mempalace_get_drawer -- Read one drawer by id
 - mempalace_search -- Search memories by query
 - mempalace_check_duplicate -- Check if a memory already exists
 - mempalace_get_aaak_spec -- Get the AAAK specification
 
 ### Palace (write)
 - mempalace_add_drawer -- Add a new memory (drawer)
+- mempalace_update_drawer -- Update an existing memory
 - mempalace_delete_drawer -- Delete a memory (drawer)
+- mempalace_memories_filed_away -- Record that memories were saved
 
 ### Knowledge Graph
 - mempalace_kg_query -- Query the knowledge graph
@@ -40,12 +44,21 @@ AI memory system. Store everything, find anything. Local, free, no API key.
 
 ### Navigation
 - mempalace_traverse -- Traverse the palace structure
+- mempalace_create_tunnel -- Create a cross-wing tunnel
+- mempalace_delete_tunnel -- Delete a cross-wing tunnel
+- mempalace_list_tunnels -- List cross-wing tunnels
 - mempalace_find_tunnels -- Find cross-wing connections
+- mempalace_follow_tunnels -- Follow tunnels from a memory
 - mempalace_graph_stats -- Graph connectivity statistics
 
 ### Agent Diary
 - mempalace_diary_write -- Write a diary entry
 - mempalace_diary_read -- Read diary entries
+
+### Operations
+- mempalace_reconnect -- Reopen palace handles after external changes
+- mempalace_sync -- Sync palace data between locations
+- mempalace_hook_settings -- Show hook/autosave settings
 
 ---
 
@@ -54,7 +67,13 @@ AI memory system. Store everything, find anything. Local, free, no API key.
     mempalace init <dir>                  Initialize a new palace
     mempalace mine <dir>                  Mine a project (default mode)
     mempalace mine <dir> --mode convos    Mine conversation exports
+    mempalace mine ~/.codex --mode codex  Mine OpenAI Codex session history
+    mempalace codex search "query"        Exact Codex session evidence lookup
+    mempalace codex list                  List mined Codex sessions
+    mempalace codex read <session-id>     Read normalized Codex session messages
+    mempalace codex status                Show Codex session coverage
     mempalace search "query"              Search your memories
+    mempalace instructions codex-search   Show Codex session search playbook
     mempalace split <dir>                 Split large transcript files
     mempalace wake-up                     Load palace into context
     mempalace compress                    Compress palace storage

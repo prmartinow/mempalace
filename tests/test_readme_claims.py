@@ -24,6 +24,9 @@ MEMPALACE_PKG = REPO_ROOT / "mempalace"
 README_PATH = REPO_ROOT / "README.md"
 MCP_TOOLS_DOC_PATH = REPO_ROOT / "website" / "reference" / "mcp-tools.md"
 MODULES_DOC_PATH = REPO_ROOT / "website" / "reference" / "modules.md"
+CODEX_PLUGIN_README_PATH = REPO_ROOT / ".codex-plugin" / "README.md"
+CODEX_PLUGIN_JSON_PATH = REPO_ROOT / ".codex-plugin" / "plugin.json"
+HELP_INSTRUCTIONS_PATH = REPO_ROOT / "mempalace" / "instructions" / "help.md"
 
 
 def _read(path: Path) -> str:
@@ -53,28 +56,46 @@ def _doc_tool_names() -> list:
     return re.findall(r"^###\s+`(mempalace_\w+)`", doc, re.MULTILINE)
 
 
+def _tool_count_claims(text: str) -> list[str]:
+    return (
+        re.findall(r"(\d+)\s+(?:MCP\s+)?tools", text, flags=re.IGNORECASE)
+        + re.findall(r"MCP\s+Tools\s*\((\d+)\)", text, flags=re.IGNORECASE)
+    )
+
+
 # ---------------------------------------------------------------------------
-# 1. Tool count — README says 19, verify actual count
+# 1. Tool count — docs and plugin metadata match actual count
 # ---------------------------------------------------------------------------
 
 
 class TestToolCount:
-    """README claims '19 tools available through MCP' in multiple places."""
+    """Tool-count claims must match the TOOLS registry."""
 
     def test_readme_tool_count_matches_code(self):
-        """Claim: README says 19 tools. Actual TOOLS dict may differ.
-
-        This test asserts the REAL tool count so the README can be updated.
-        If TOOLS has 25 entries, the README should say 25, not 19.
-        """
         actual_count = len(_tools_dict_keys())
-        readme = _readme()
-        # Find all "19 tools" claims in README
-        claimed_counts = re.findall(r"(\d+)\s+tools", readme)
-        for claimed in claimed_counts:
+        paths = [
+            README_PATH,
+            CODEX_PLUGIN_README_PATH,
+            CODEX_PLUGIN_JSON_PATH,
+            HELP_INSTRUCTIONS_PATH,
+        ]
+        for path in paths:
+            text = _read(path)
+            claimed_counts = _tool_count_claims(text)
+            assert claimed_counts, f"No MCP tool-count claim found in {path.relative_to(REPO_ROOT)}"
+            for claimed in claimed_counts:
+                assert int(claimed) == actual_count, (
+                    f"{path.relative_to(REPO_ROOT)} claims {claimed} tools but TOOLS dict "
+                    f"has {actual_count}. Update the packaged docs/metadata."
+                )
+
+    def test_mcp_tools_reference_count_matches_code(self):
+        actual_count = len(_tools_dict_keys())
+        doc = _read(MCP_TOOLS_DOC_PATH)
+        for claimed in re.findall(r"all\s+(\d+)\s+MCP tools", doc, flags=re.IGNORECASE):
             assert int(claimed) == actual_count, (
-                f"README claims {claimed} tools but TOOLS dict has {actual_count}. "
-                f"Update every occurrence of '{claimed} tools' to '{actual_count} tools'."
+                f"{MCP_TOOLS_DOC_PATH.relative_to(REPO_ROOT)} claims {claimed} MCP tools "
+                f"but TOOLS dict has {actual_count}."
             )
 
 
@@ -107,6 +128,12 @@ class TestReadmeToolsExistInCode:
             f"Either add them to mcp_server.py or remove them from "
             f"{MCP_TOOLS_DOC_PATH.relative_to(REPO_ROOT)}."
         )
+
+    def test_backticked_readme_tool_names_exist(self):
+        code_tools = set(_tools_dict_keys())
+        readme_tools = sorted(set(re.findall(r"`(mempalace_\w+)`", _readme())))
+        unknown = [name for name in readme_tools if name not in code_tools]
+        assert unknown == [], f"README references nonexistent MCP tools: {unknown}"
 
 
 # ---------------------------------------------------------------------------

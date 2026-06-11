@@ -12,7 +12,7 @@ Clarify:
 
 ## 2. Choose the mining mode
 
-There are three mining modes:
+There are four mining modes:
 
 ### Project mining
 
@@ -31,6 +31,13 @@ Mines conversation exports from Claude, ChatGPT, or Slack into the palace.
     mempalace mine <dir> --mode convos --extract general
 
 Auto-classifies mined content into decisions, milestones, and problems.
+
+### Codex session mining
+
+    mempalace mine ~/.codex --mode codex --wing codex
+
+Mines OpenAI Codex session history with Codex-aware parsing and MemPalace-owned
+chunking, drawers, embeddings, and palace metadata.
 
 ## 3. Optionally split mega-files first
 
