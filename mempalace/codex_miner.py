@@ -469,6 +469,7 @@ def state_db_error_is_transient(error: Optional[str]) -> bool:
 
 def parse_session_file(path: Path, archived: bool) -> CodexSession:
     session_id = session_id_from_path(path)
+    filename_has_session_id = bool(UUID_RE.search(path.name))
     parsed = CodexSession(session_id=session_id, file_path=str(path), archived=archived)
     event_fallback_messages: list[CodexMessage] = []
     response_message_seen = False
@@ -498,7 +499,7 @@ def parse_session_file(path: Path, archived: bool) -> CodexSession:
 
         if event_type == "session_meta":
             sid = payload.get("id")
-            if sid:
+            if sid and not filename_has_session_id:
                 parsed.session_id = str(sid)
             parsed.created_at = parse_iso(payload.get("timestamp")) or parsed.created_at
             parsed.cwd = payload.get("cwd") or parsed.cwd

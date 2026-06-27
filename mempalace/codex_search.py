@@ -14,12 +14,14 @@ from dataclasses import dataclass
 from datetime import datetime
 import json
 import math
+import os
 from pathlib import Path
 import re
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .codex_miner import (
     CodexSession,
+    UUID_RE,
     expand_path,
     load_session_index,
     load_state_threads,
@@ -37,6 +39,7 @@ from .codex_repository import (
 
 
 DEFAULT_CODEX_SEARCH_CANDIDATES = 50_000
+DEFAULT_CODEX_SEMANTIC_CANDIDATES = 20
 
 
 @dataclass
@@ -53,6 +56,12 @@ class CodexFilters:
     offset: int = 0
 
 
+SupplementalSearch = Callable[
+    [str, str, CodexFilters, int, Optional[str]],
+    dict[str, Any],
+]
+
+
 def palace_path_from_args(args) -> str:
     if getattr(args, "palace", None):
         return str(expand_path(args.palace))
@@ -67,6 +76,26 @@ def codex_repository(
     return repository or ChromaCodexSessionRepository(
         palace_path,
         collection_name or get_configured_collection_name(),
+    )
+
+
+def default_supplemental_search(
+    query: str,
+    palace_path: str,
+    filters: CodexFilters,
+    limit: int,
+    collection_name: Optional[str],
+) -> dict[str, Any]:
+    from .searcher import search_memories
+
+    return search_memories(
+        query,
+        palace_path,
+        wing=filters.wing,
+        room=filters.room,
+        n_results=limit,
+        candidate_strategy="union",
+        collection_name=collection_name,
     )
 
 
@@ -186,6 +215,136 @@ def make_snippet(text: str, query: str, radius: int = 140) -> str:
     return snippet
 
 
+def semantic_score(hit: dict[str, Any]) -> float:
+    try:
+        value = float(hit.get("similarity") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, min(1.0, value))
+
+
+def semantic_hit_keys(hit: dict[str, Any]) -> tuple[set[str], set[str]]:
+    session_ids: set[str] = set()
+    source_names: set[str] = set()
+    text = str(hit.get("text") or "")
+    for pattern in (r"(?m)^session_id:\s*([^\s]+)", r"\bcodex resume\s+([^\s]+)"):
+        for match in re.finditer(pattern, text):
+            session_ids.add(match.group(1).strip())
+    for match in UUID_RE.finditer(text):
+        session_ids.add(match.group(0))
+
+    source_file = str(hit.get("source_file") or "")
+    if source_file:
+        source_name = Path(source_file).name
+        source_names.add(source_name)
+        for match in UUID_RE.finditer(source_name):
+            session_ids.add(match.group(0))
+    return session_ids, source_names
+
+
+def better_session_meta(existing: Optional[dict[str, Any]], candidate: dict[str, Any]) -> dict[str, Any]:
+    if existing is None:
+        return candidate
+    return candidate if session_time(candidate) > session_time(existing) else existing
+
+
+def supplemental_candidates_from_hits(
+    hits: list[dict[str, Any]],
+    repo: CodexSessionRepository,
+    filters: CodexFilters,
+) -> list[dict[str, Any]]:
+    keyed_hits = []
+    all_session_ids: set[str] = set()
+    all_source_names: set[str] = set()
+    for hit in hits:
+        session_ids, source_names = semantic_hit_keys(hit)
+        if not session_ids and not source_names:
+            continue
+        keyed_hits.append((hit, session_ids, source_names))
+        all_session_ids.update(session_ids)
+        all_source_names.update(source_names)
+
+    if not keyed_hits:
+        return []
+
+    meta_by_session: dict[str, dict[str, Any]] = {}
+    meta_by_source_name: dict[str, dict[str, Any]] = {}
+    for meta in repo.all_metadata():
+        if not metadata_matches(meta, filters):
+            continue
+        session_id = str(meta.get("session_id") or "")
+        source_file = str(meta.get("source_file") or "")
+        source_name = Path(source_file).name if source_file else ""
+        if session_id and session_id in all_session_ids:
+            meta_by_session[session_id] = better_session_meta(meta_by_session.get(session_id), meta)
+        if source_name and source_name in all_source_names:
+            meta_by_source_name[source_name] = better_session_meta(
+                meta_by_source_name.get(source_name),
+                meta,
+            )
+
+    candidates = []
+    seen: set[tuple[str, str]] = set()
+    for hit, session_ids, source_names in keyed_hits:
+        meta = None
+        for session_id in session_ids:
+            meta = meta_by_session.get(session_id)
+            if meta:
+                break
+        if meta is None:
+            for source_name in source_names:
+                meta = meta_by_source_name.get(source_name)
+                if meta:
+                    break
+        if meta is None:
+            continue
+        session_id = str(meta.get("session_id") or "")
+        text = str(hit.get("text") or meta.get("chroma:document") or "")
+        dedupe_key = (session_id, text[:200])
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        candidates.append(
+            {
+                "row_id": None,
+                "metadata": meta,
+                "text": text,
+                "semantic_score": semantic_score(hit),
+                "matched_via": hit.get("matched_via") or "semantic",
+            }
+        )
+    return candidates
+
+
+def supplemental_search_candidates(
+    query: str,
+    palace_path: str,
+    filters: CodexFilters,
+    repo: CodexSessionRepository,
+    collection_name: Optional[str],
+    supplemental_search: Optional[SupplementalSearch],
+    supplemental_limit: int,
+    enable_default: bool,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    if supplemental_limit <= 0:
+        return [], []
+    search_fn = supplemental_search
+    if search_fn is None:
+        if not enable_default:
+            return [], []
+        search_fn = default_supplemental_search
+    try:
+        result = search_fn(query, palace_path, filters, supplemental_limit, collection_name)
+    except Exception as exc:
+        return [], [f"MemPalace semantic search skipped: {exc}"]
+    if result.get("error"):
+        return [], [f"MemPalace semantic search skipped: {result['error']}"]
+    hits = result.get("results") or []
+    if not isinstance(hits, list):
+        return [], []
+    return supplemental_candidates_from_hits(hits, repo, filters), []
+
+
 def session_summary(meta: dict[str, Any]) -> dict[str, Any]:
     session_id = str(meta.get("session_id") or "")
     return {
@@ -224,8 +383,20 @@ def search_sessions(
     collection_name: Optional[str] = None,
     max_candidates: int = DEFAULT_CODEX_SEARCH_CANDIDATES,
     repository: Optional[CodexSessionRepository] = None,
+    supplemental_search: Optional[SupplementalSearch] = None,
+    supplemental_limit: int = DEFAULT_CODEX_SEMANTIC_CANDIDATES,
 ) -> dict[str, Any]:
+    exact_uuid_query = bool(UUID_RE.fullmatch(query.strip()))
     repo = codex_repository(palace_path, collection_name, repository)
+    if exact_uuid_query:
+        exact_result = exact_uuid_search_result(query, palace_path, filters, repo)
+        if exact_result:
+            offset = max(filters.offset, 0)
+            limit = max(filters.limit, 0)
+            results = [exact_result]
+            results = results[offset : offset + limit] if limit else results[offset:]
+            return {"query": query, "mode": "keyword", "results": results, "warnings": []}
+
     drawers = repo.search_drawers(query, max_candidates)
     warnings = []
     if max_candidates > 0 and len(drawers) >= max_candidates:
@@ -237,12 +408,26 @@ def search_sessions(
         if not metadata_matches(meta, filters):
             continue
         candidates.append({"row_id": drawer.row_id, "metadata": meta, "text": drawer.text})
+    if not exact_uuid_query:
+        semantic_candidates, semantic_warnings = supplemental_search_candidates(
+            query,
+            palace_path,
+            filters,
+            repo,
+            collection_name,
+            supplemental_search,
+            supplemental_limit,
+            enable_default=repository is None and collection_name is None and max_candidates > 0,
+        )
+        candidates.extend(semantic_candidates)
+        warnings.extend(semantic_warnings)
 
     scores = bm25_scores(query, [candidate["text"] for candidate in candidates])
     normalized = normalize_scores(scores)
     for candidate, raw, score in zip(candidates, scores, normalized):
+        semantic = float(candidate.get("semantic_score") or 0.0)
         candidate["keyword_score"] = raw
-        candidate["score"] = score
+        candidate["score"] = max(score, semantic)
     candidates.sort(key=lambda item: item["score"], reverse=True)
 
     sessions: dict[str, dict[str, Any]] = {}
@@ -265,6 +450,7 @@ def search_sessions(
                     "chunk_index": meta.get("chunk_index"),
                     "snippet": make_snippet(candidate["text"], query),
                     "keyword_score": candidate["keyword_score"],
+                    "matched_via": candidate.get("matched_via") or "keyword",
                 }
             )
 
@@ -318,6 +504,43 @@ def infer_codex_home(path: Path) -> Optional[Path]:
     return None
 
 
+def find_session_file_by_name(codex_homes: set[Path], target: str) -> Optional[Path]:
+    if not UUID_RE.fullmatch(target):
+        return None
+    matches: list[Path] = []
+    for codex_home in codex_homes:
+        for dirname in ("sessions", "archived_sessions"):
+            root = codex_home / dirname
+            if not root.exists():
+                continue
+            matches.extend(path for path in root.rglob(f"*{target}*.jsonl") if path.is_file())
+    if not matches:
+        return None
+    return max(matches, key=lambda path: path.stat().st_mtime_ns)
+
+
+def default_codex_homes() -> set[Path]:
+    homes: set[Path] = {expand_path("~/.codex")}
+    codex_home = os.environ.get("CODEX_HOME")
+    if codex_home:
+        homes.add(expand_path(codex_home))
+    return {home for home in homes if home.exists()}
+
+
+def codex_homes_from_metadata(repo: CodexSessionRepository, filters: CodexFilters) -> set[Path]:
+    codex_homes: set[Path] = set()
+    for meta in repo.all_metadata():
+        if not metadata_matches(meta, filters, include_role=False):
+            continue
+        source_file = str(meta.get("source_file") or "")
+        if not source_file:
+            continue
+        codex_home = infer_codex_home(expand_path(source_file))
+        if codex_home:
+            codex_homes.add(codex_home)
+    return codex_homes
+
+
 def resolve_session_file(
     palace_path: str,
     target: str,
@@ -333,14 +556,37 @@ def resolve_session_file(
     filters = CodexFilters(wing=wing, room=room, source=source, archived="any", limit=0)
     repo = codex_repository(palace_path, collection_name, repository)
     matches: list[dict[str, Any]] = []
+    filename_matches: list[dict[str, Any]] = []
+    seen_filename_matches: set[str] = set()
+    codex_homes: set[Path] = set()
     for meta in repo.all_metadata():
-        if str(meta.get("session_id") or "") != target:
+        if not metadata_matches(meta, filters, include_role=False):
             continue
-        if metadata_matches(meta, filters, include_role=False):
+        source_file = str(meta.get("source_file") or "")
+        if source_file:
+            codex_home = infer_codex_home(expand_path(source_file))
+            if codex_home:
+                codex_homes.add(codex_home)
+        if str(meta.get("session_id") or "") == target:
             matches.append(meta)
+            continue
+        if source_file and target in Path(source_file).name and source_file not in seen_filename_matches:
+            seen_filename_matches.add(source_file)
+            filename_matches.append(meta)
+    named_path = find_session_file_by_name(codex_homes, target)
+    if named_path:
+        return named_path, {"source_file": str(named_path)}
+    if not matches:
+        matches = filename_matches
     if not matches:
         raise CodexSearchError(f"Codex session not found in MemPalace: {target}")
-    matches.sort(key=session_time, reverse=True)
+    matches.sort(
+        key=lambda meta: (
+            target in Path(str(meta.get("source_file") or "")).name,
+            session_time(meta),
+        ),
+        reverse=True,
+    )
     source_file = matches[0].get("source_file")
     if not source_file:
         raise CodexSearchError(f"Codex session has no source_file metadata: {target}")
@@ -348,6 +594,49 @@ def resolve_session_file(
     if not path.exists():
         raise CodexSearchError(f"Codex session source file is missing: {path}")
     return path, matches[0]
+
+
+def exact_uuid_search_result(
+    query: str,
+    palace_path: str,
+    filters: CodexFilters,
+    repo: CodexSessionRepository,
+) -> Optional[dict[str, Any]]:
+    target = query.strip()
+    path = find_session_file_by_name(default_codex_homes(), target)
+    if not path:
+        path = find_session_file_by_name(codex_homes_from_metadata(repo, filters), target)
+    if not path:
+        return None
+    archived = "archived_sessions" in path.parts
+    session = parse_session_file(path, archived=archived)
+    codex_home = infer_codex_home(path)
+    if codex_home:
+        session = merge_metadata(
+            session,
+            load_session_index(codex_home),
+            load_state_threads(codex_home)[0].get(session.session_id) or {},
+        )
+    summary = session_to_json(session)
+    if filters.project and filters.project not in str(summary.get("cwd") or ""):
+        return None
+    if filters.archived == "exclude" and boolish(summary.get("archived")):
+        return None
+    if filters.archived == "only" and not boolish(summary.get("archived")):
+        return None
+    summary["score"] = 1.0
+    summary["matches"] = [
+        {
+            "drawer_id": None,
+            "role": None,
+            "message_ordinal": None,
+            "chunk_index": None,
+            "snippet": f"Matched Codex source filename: {path.name}",
+            "keyword_score": None,
+            "matched_via": "filename",
+        }
+    ]
+    return summary
 
 
 def read_session(

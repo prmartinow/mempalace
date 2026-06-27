@@ -164,6 +164,7 @@ class ChromaCodexSessionRepository:
         conn: sqlite3.Connection,
         query: str,
         max_candidates: int,
+        phrase_only: bool = False,
     ) -> list[int]:
         if max_candidates <= 0:
             return []
@@ -171,7 +172,7 @@ class ChromaCodexSessionRepository:
         compact = re.sub(r"\s+", " ", query).strip()
         if len(compact) >= 2:
             terms.append(compact)
-        if not re.search(r"[^\w\s]", compact):
+        if not phrase_only and not re.search(r"[^\w\s]", compact):
             terms.extend(token for token in TOKEN_RE.findall(query) if len(token) >= 2)
         deduped_terms: list[str] = []
         seen: set[str] = set()
@@ -185,10 +186,11 @@ class ChromaCodexSessionRepository:
             return []
         clauses = " OR ".join(["doc.string_value LIKE ? ESCAPE '\\'"] * len(deduped_terms[:20]))
         params = [f"%{self._escape_like(term)}%" for term in deduped_terms[:20]]
+        priority = params[0]
         try:
             rows = conn.execute(
                 f"""
-                SELECT DISTINCT e.id AS row_id
+                SELECT e.id AS row_id
                 FROM embedding_metadata doc
                 JOIN embeddings e ON e.id = doc.id
                 JOIN segments s ON s.id = e.segment_id
@@ -203,9 +205,12 @@ class ChromaCodexSessionRepository:
                         AND im.string_value = 'codex-session'
                   )
                   AND ({clauses})
+                ORDER BY
+                  CASE WHEN doc.string_value LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END,
+                  e.id
                 LIMIT ?
                 """,
-                (self.collection_name, *params, int(max_candidates)),
+                (self.collection_name, *params, priority, int(max_candidates)),
             ).fetchall()
         except sqlite3.Error:
             return []
@@ -219,15 +224,26 @@ class ChromaCodexSessionRepository:
     ) -> list[int]:
         if max_candidates <= 0:
             return []
+        target = int(max_candidates)
+        phrase_results = self._literal_candidate_ids(conn, query, target, phrase_only=True)
         tokens = [token.lower() for token in TOKEN_RE.findall(query) if len(token) >= 3]
         if not tokens:
-            return self._literal_candidate_ids(conn, query, max_candidates)
+            return phrase_results
         fts_query = " OR ".join(tokens[:20])
-        target = int(max_candidates)
         try:
-            results = self._codex_fts_row_ids(conn, fts_query, target)
+            fts_results = self._codex_fts_row_ids(conn, fts_query, target)
         except sqlite3.Error:
-            results = []
-        if results:
-            return results[:target]
-        return self._literal_candidate_ids(conn, query, target)
+            fts_results = []
+        literal_results = []
+        if len(phrase_results) + len(fts_results) < target:
+            literal_results = self._literal_candidate_ids(conn, query, target)
+        merged: list[int] = []
+        seen: set[int] = set()
+        for row_id in [*phrase_results, *fts_results, *literal_results]:
+            if row_id in seen:
+                continue
+            seen.add(row_id)
+            merged.append(row_id)
+            if len(merged) >= target:
+                break
+        return merged

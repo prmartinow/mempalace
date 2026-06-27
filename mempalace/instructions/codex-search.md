@@ -29,16 +29,21 @@ For scheduled setups, also check the indexing timer/logs:
 
 ## 2. Start Broad, Then Narrow
 
-Use both general palace search and Codex-specific exact search. They answer
-different questions.
+Start with Codex-specific search. It unions Codex exact/keyword candidates
+with supplemental semantic candidates from the normal MemPalace search path for
+`codex/session-history`, then maps hits back to readback-ready Codex sessions.
+Exact UUID searches stay filename-first and skip semantic expansion. Exact
+literal phrases are preferred before noisy token FTS candidates.
 
-Broad semantic/hybrid recall:
-
-    mempalace search "older Google Drive migration to RPC" --wing codex --room session-history --results 20
-
-Exact Codex evidence search:
+Primary session-history search:
 
     mempalace codex search "Google Drive RPC rclone mirror" --json --limit 20 --archived any
+
+Standalone broad semantic/hybrid recall remains useful as an independent
+cross-check when the query is broad, ranking looks suspicious, or you are
+debugging search behavior:
+
+    mempalace search "older Google Drive migration to RPC" --wing codex --room session-history --results 20
 
 Do not stop at the first plausible hit if the query is broad. Newer long
 sessions can dominate because they repeat the same words many times.
